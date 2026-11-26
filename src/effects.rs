@@ -114,6 +114,23 @@ pub fn displayed(value: f64, minimum: f64, maximum: f64) -> f64 {
     }
 }
 
+/// The display-geometry scale: a live metric divided by the startup BASE it was
+/// measured against. Absolute by construction — callers pass `(live, base)`, so
+/// N display changes produce the same ratio as one. A running product of
+/// per-change ratios compounds whenever some other path (a resolution change in
+/// `reposition`) moves the geometry without updating the accumulator, and every
+/// later toggle then multiplies the stale factor in.
+///
+/// Junk on either side (non-finite, zero, negative) yields `1.0` — no scaling —
+/// rather than `NaN`/`0`/`inf`, which would erase or explode the silhouette.
+pub fn display_scale(live: f64, base: f64) -> f64 {
+    if live.is_finite() && base.is_finite() && live > 0.0 && base > 0.0 {
+        live / base
+    } else {
+        1.0
+    }
+}
+
 /// One pure frame decision shared by drawing and accessibility changes.
 pub fn motion_frame(
     height: &crate::animation::Spring,
@@ -223,6 +240,38 @@ mod tests {
         assert_eq!(displayed(f64::NAN, 33.0, 620.0), 33.0);
         assert!(animation_active(true, false));
         assert!(!animation_active(true, true));
+    }
+
+    #[test]
+    fn display_scale_is_absolute_against_the_startup_base() {
+        // The regression this pins: a scale accumulated per change (and a
+        // display change that moves the canvas WITHOUT touching the scale) made
+        // the open geometry drift further from the preference on every toggle.
+        // An absolute ratio answers the same question once, however many hops.
+        assert_eq!(display_scale(2560.0, 1710.0), 2560.0 / 1710.0);
+        assert_eq!(display_scale(1710.0, 1710.0), 1.0);
+        assert_eq!(display_scale(1000.0, 2000.0), 0.5);
+
+        // Round-tripping A -> B -> A returns to the identity, not to a product.
+        let base = 1710.0;
+        assert_eq!(
+            display_scale(2560.0, base) * display_scale(base, base),
+            display_scale(2560.0, base)
+        );
+        assert_eq!(display_scale(base, base), 1.0);
+
+        // Junk resolves to "no scaling", never to NaN/0/inf geometry.
+        for (live, base) in [
+            (f64::NAN, 1710.0),
+            (1710.0, f64::NAN),
+            (f64::INFINITY, 1710.0),
+            (1710.0, 0.0),
+            (0.0, 1710.0),
+            (-100.0, 1710.0),
+            (1710.0, -1.0),
+        ] {
+            assert_eq!(display_scale(live, base), 1.0, "{live} / {base}");
+        }
     }
 }
 

@@ -62,12 +62,7 @@ pub fn draw_grid(
 ) {
     let ctx_opt = Some(ctx);
     let cols = if grid.is_empty() { 0 } else { grid[0].len() };
-    let used_cols = if cell_width > 0.0 {
-        (usable / cell_width).floor() as usize
-    } else {
-        cols
-    };
-    let used_cols = if used_cols < cols { used_cols } else { cols };
+    let used_cols = used_columns(usable, cell_width, cols);
 
     // y-up space: the baseline sits `descent` ABOVE the row rect's bottom
     // edge, so glyph ink fills [bottom, bottom + ascent + descent] = the cell.
@@ -183,7 +178,10 @@ pub fn draw_grid(
 /// The (bottom, height) of grid row `row` in the y-up layer space: the grid
 /// hangs from the panel top, and rows below the silhouette bottom
 /// (`PANEL_HEIGHT - height`) are skipped.
-fn row_rect(
+///
+/// `pub(crate)` so the hit-test tests can pin the inverse mapping against THIS
+/// function rather than against a copy of its arithmetic.
+pub(crate) fn row_rect(
     row: usize,
     cell_height: CGFloat,
     height: CGFloat,
@@ -194,6 +192,146 @@ fn row_rect(
         return None;
     }
     Some((bottom, cell_height))
+}
+
+/// How many columns of a `cols`-column session are actually painted inside a
+/// silhouette whose inner width is `usable`: the session can be wider than the
+/// live silhouette mid-animation, and the grid must then stop at the visible
+/// edge. One expression shared by `draw_grid` and mouse hit-testing, so a click
+/// can never address a column that was never painted.
+pub fn used_columns(usable: CGFloat, cell_width: CGFloat, cols: usize) -> usize {
+    if cell_width > 0.0 {
+        let painted = (usable / cell_width).floor() as usize;
+        if painted < cols { painted } else { cols }
+    } else {
+        cols
+    }
+}
+
+/// The grid row whose rect contains a panel-local y-up coordinate — the exact
+/// inverse of [`row_rect`], so hit-testing and painting cannot drift.
+///
+/// `None` above the first row (the header band, and the gear button that lives
+/// in it), below the silhouette's bottom edge, or when the row metric is unusable.
+/// Mouse selection and the click routing share this one mapping.
+pub fn grid_row_at(
+    y: CGFloat,
+    cell_height: CGFloat,
+    height: CGFloat,
+    header: CGFloat,
+) -> Option<usize> {
+    if cell_height <= 0.0 || !cell_height.is_finite() || !y.is_finite() {
+        return None;
+    }
+    // row_rect's bottom for row `r` is `T - (r + 1) * cell_height` with
+    // `T = PANEL_HEIGHT - GRID_TOP_PAD - header`, and the row spans
+    // `[T - (r+1)*cell, T - r*cell)` — bottom inclusive, top exclusive (the
+    // top edge belongs to the row above). Inverting that gives
+    // `r = ceil((T - y) / cell) - 1`, which reproduces `row_rect`'s boundaries
+    // exactly rather than off-by-one at a row edge.
+    let top = PANEL_HEIGHT - GRID_TOP_PAD - header;
+    let row = ((top - y) / cell_height).ceil() - 1.0;
+    if !row.is_finite() || row < 0.0 {
+        return None;
+    }
+    let row = row as usize;
+    row_rect(row, cell_height, height, header).map(|_| row)
+}
+
+/// The deepest grid row still on screen, or `None` when no row is visible at
+/// all (a closed or collapsing panel, or an unusable row metric).
+///
+/// The ceiling is the number of rows the panel's band can actually hold —
+/// `floor((height - GRID_TOP_PAD - header) / cell_height)` — and the loop only
+/// counts rows BELOW row 0, so it runs at most that many times. Walking
+/// `row_rect` upward until it returns `None` instead looks equivalent but does
+/// not terminate for `cell_height == 0`: every row's bottom is then the same
+/// `PANEL_HEIGHT - GRID_TOP_PAD - header`, so `row_rect` never runs out and the
+/// spin locks up the test thread (and in the app the main thread, since a drag
+/// reaches this through `grid_row_at_clamped`). A non-finite metric yields
+/// `None` for the same reason `grid_row_at` does.
+pub fn deepest_visible_row(
+    cell_height: CGFloat,
+    height: CGFloat,
+    header: CGFloat,
+) -> Option<usize> {
+    if cell_height <= 0.0 || !cell_height.is_finite() || !height.is_finite() {
+        return None;
+    }
+    if row_rect(0, cell_height, height, header).is_none() {
+        return None;
+    }
+    let band = height - GRID_TOP_PAD - header;
+    if band <= 0.0 || !band.is_finite() {
+        return None;
+    }
+    let visible = (band / cell_height).floor().max(1.0) as usize;
+    let mut deepest = 0usize;
+    while deepest + 1 < visible && row_rect(deepest + 1, cell_height, height, header).is_some() {
+        deepest += 1;
+    }
+    Some(deepest)
+}
+
+/// Like [`grid_row_at`], but a point outside the grid clamps to the nearest
+/// visible row instead of returning `None`. Used by a selection DRAG: pulling
+/// the pointer up into the header band or down past the chin must still select
+/// to that edge, which is what every terminal does. `None` only when no row of
+/// the grid is visible at all (a collapsed or collapsing panel).
+pub fn grid_row_at_clamped(
+    y: CGFloat,
+    cell_height: CGFloat,
+    height: CGFloat,
+    header: CGFloat,
+) -> Option<usize> {
+    match grid_row_at(y, cell_height, height, header) {
+        Some(row) => Some(row),
+        None => {
+            let deepest = deepest_visible_row(cell_height, height, header)?;
+            let top = PANEL_HEIGHT - GRID_TOP_PAD - header;
+            Some(if y > top { 0 } else { deepest })
+        }
+    }
+}
+
+/// The grid column for a panel-local x, given the grid's left edge (`x0`) and
+/// cell width; `None` outside `0..columns`.
+pub fn grid_column_at(
+    x: CGFloat,
+    x0: CGFloat,
+    cell_width: CGFloat,
+    columns: usize,
+) -> Option<usize> {
+    if cell_width <= 0.0 || !cell_width.is_finite() || !x.is_finite() || columns == 0 {
+        return None;
+    }
+    let column = ((x - x0) / cell_width).floor();
+    if !column.is_finite() || column < 0.0 || column >= columns as CGFloat {
+        return None;
+    }
+    Some(column as usize)
+}
+
+/// [`grid_column_at`] for a drag: clamp instead of rejecting, so a pointer
+/// pulled past the grid's left or right edge selects to that edge.
+pub fn grid_column_at_clamped(
+    x: CGFloat,
+    x0: CGFloat,
+    cell_width: CGFloat,
+    columns: usize,
+) -> Option<usize> {
+    if cell_width <= 0.0 || !cell_width.is_finite() || columns == 0 {
+        return None;
+    }
+    let column = if x.is_finite() {
+        ((x - x0) / cell_width).floor()
+    } else {
+        0.0
+    };
+    if !column.is_finite() {
+        return Some(0);
+    }
+    Some(column.clamp(0.0, (columns - 1) as CGFloat) as usize)
 }
 
 /// An sRGB color from `0..1` components.

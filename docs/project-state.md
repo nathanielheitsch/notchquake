@@ -12,7 +12,11 @@
 
 - Animated notch panel and Carbon global toggle hotkey with transactional registration
   and stale-event generation guards; new-tab routing is terminal-local.
-- Live PTY sessions, dynamic tabs, terminal key routing, scrollback, paste sanitization,
+- Live PTY sessions, dynamic tabs, terminal key routing, scrollback (wheel and
+  trackpad, with legacy row-count vs precise point deltas handled separately and
+  the macOS scroll-direction preference read on both wheel paths),
+  mouse text selection with a palette-derived highlight and `Cmd+C` copy of the
+  selection, paste sanitization,
   and byte-transparent OSC observation with zsh shell integration for tab metadata.
 - Separate tabbed native settings window; persisted fonts, colors, geometry, cursor,
   hotkeys, notifications, and scrollback preferences.
@@ -20,6 +24,14 @@
 - Strict CoreText monospace resolution, Reduce Motion support, main-menu integration,
   and app-wide click gating for native windows.
 - Display-width canvas and live terminal/PTY resize when open dimensions change.
+- Multi-display correctness: raw notch measurement kept separate from the
+  fallback closed-pill width (so a flat display no longer claims a physical
+  notch and `notch_screen` cannot prefer a flat external panel over the real
+  notch), absolute display scaling from the startup base rather than a
+  multiplicative accumulator, open height and PTY row count clamped to the live
+  display height, live screen height refreshed on every geometry path, and
+  closed-pill clicks routed through the same move-to-pointer-display transition
+  as the global hotkey.
 - Internal `BNT.` preference keys and `BNT_DEFAULTS_SUITE` remain intentional.
   The bundle-ID rename reset preferences once; version bumps do not reset them.
 
@@ -39,8 +51,34 @@ artifact carries only an ad-hoc local signature: it is a build output for
 inspection, **not** a release, and `spctl` rejects it.
 
 On the pushed `main` HEAD, formatting, `cargo build --locked`, and
-`cargo test --locked` pass locally (**44 tests, 0 failures**). Earlier work also
+`cargo test --locked` pass locally (**73 tests, 0 failures**). Earlier work also
 reports live panel/tab/hotkey checks.
+
+Scroll wheel and trackpad scrolling over the panel was code-fixed on 2026-11-13
+(viewport indexing, legacy-vs-precise delta handling, sign; see AGENTS.md lesson
+59) and is covered by pure unit tests. Synthetic scroll events cannot be injected
+here at all — CGEventPost delivers zero scrollWheel: callbacks even to a live
+NSScrollView inside a live run loop — so direction and delta mapping were closed
+instead by a REAL-DEVICE TRACE: a temporary instrumented build logged
+precise/inverted/scrollingDeltaY/deltaY/lines from both wheel entry points while
+the user scrolled on the trackpad (640 events captured, module then deleted). It
+confirmed the shipped mapping: the primary scrollWheel: override carries every
+gesture, scrollingDeltaY arrives in POINTS (8 against deltaY=0.4), and with "Scroll
+direction: natural" OFF (com.apple.swipescrolldirection = 0) the flag correctly
+reads false, so the pass-through normalization is right. The user's setting is
+threaded through BOTH wheel paths into one normalization site
+(`scroll_direction_delta`, see AGENTS.md lessons 62 and 63); because AppKit folds
+that preference into the delivered delta itself, the normalization stays a
+deliberate pass-through and the flag is never negated. The one case still
+unproven is a machine with natural scrolling ON, so **a real wheel/trackpad pass
+under BOTH settings is owed** as the remaining end-to-end check. Mouse text
+selection landed on 2026-11-13 on top of
+alacritty's own `Selection` / `Term::selection_to_string` (a press selects one cell
+or a dragged region, a double-click selects whole lines, the uniform highlight
+follows its TEXT when scrolled, and `Cmd+C` copies only when a selection exists —
+see AGENTS.md lesson 60). It is covered by pure tests only, because a drag cannot
+be injected here, so **a real drag / double-click / Cmd+C pasteboard pass over an
+open panel is still owed**.
 
 Real-user slider dragging, popup selection, widened-panel outside-click behavior,
 all settings tabs, and shell-exit teardown still need a complete manual pass.

@@ -101,6 +101,56 @@ NSEvent::removeMonitor(monitor)     // unsafe
   `&DynBlock<dyn Fn(NonNull<NSEvent>) -> *mut NSEvent>` (return null to keep event).
 - Mouse: `NSEventMask::MouseDown`/`MouseUp`; `locationInWindow() -> NSPoint`
   (window-base coords, bottom-left origin); `buttonNumber()`, `clickCount()`.
+- **Scroll wheel**: `NSEventMask::ScrollWheel = 1 << 22`. Read
+  `hasPreciseScrollingDeltas() -> bool` and `scrollingDeltaY() -> CGFloat` — NOT
+  `deltaY()`. `scrollingDeltaY` is in POINTS when precise (trackpad / Magic Mouse)
+  and is already a ROW/LINE count when it is not (ordinary mouse wheel); that is
+  AppKit's documented contract (NSEvent.h: "When -hasPreciseScrollingDeltas
+  returns NO, multiply the returned value by line or row height"). Dividing a
+  legacy count by a ~16pt cell height yields `trunc(3/16) == 0` — the wheel
+  appears dead.
+  SYNTHETIC events (`CGEventCreateScrollWheelEvent`, macOS 26) give
+  `deltaY == scrollingDeltaY` for line units (`±3`) and
+  `scrollingDeltaY == 8 * deltaY` for pixel units (`deltaY=80` ->
+  `scrollingDeltaY=640`); a REAL trackpad gives `scrollingDeltaY == 10 * deltaY`
+  (`8` with `0.8`, `10` with `1.0`). Treat the multiplier as device- and
+  unit-dependent, never a constant — only that the PRECISE delta is the value
+  expressed in POINTS.
+  Sign: a POSITIVE delta reveals NEWER content, so a custom view feeding
+  alacritty's `Scroll::Delta` (where `+n` shows OLDER content) must negate exactly
+  once. Do not verify this with synthetic events: on macOS 26 a CGEvent-posted
+  scroll reaches no `NSScrollView` and no local monitor at all, so direction is
+  only checkable with a real gesture. Real-device trace (trackpad, "Scroll
+  direction: natural" OFF): every gesture arrived on the view's own
+  `scrollWheel:` override with `hasPreciseScrollingDeltas = true` and
+  `isDirectionInvertedFromDevice = false`.
+- **Scroll direction preference**: `isDirectionInvertedFromDevice() -> bool`
+  (`directionInvertedFromDevice`, macOS 10.7+). `NSEvent.h` is explicit that AppKit
+  applies the user's "Scroll direction: natural" setting by inverting
+  `deltaX/Y`/`scrollingDeltaX/Y` **inside the event**, and that this flag only
+  reports that the inversion happened ("compensate by multiplying -1 if needed" —
+  only for uses that must NOT respect the preference). So a terminal that should
+  follow the setting reads the flag and passes the delta through unchanged;
+  negating on it double-inverts. Measured on macOS 26: a `NSEvent` built from
+  `CGEventCreateScrollWheelEvent` reports `false` and an un-negated delta even with
+  `com.apple.swipescrolldirection` forced true, i.e. the inversion is applied
+  upstream on the real device stream and CANNOT be reproduced synthetically. A
+  real-device trace proved the OFF case end to end (natural scrolling OFF: flag
+  false, un-negated delta, correct direction); a machine with the setting ON still
+  owes the same real pass.
+- A global monitor does NOT observe events AppKit delivers to another target, so
+  a view's own `scrollWheel:` override (in objc2: `#[unsafe(method(scrollWheel:))]
+  fn scroll_wheel_event(&self, event: &NSEvent)`, declared on the `NSResponder`
+  chain) is the primary path and the global monitor is only the fallback. There is
+  no double-count risk: AppKit sends a scroll event to exactly one target.
+- **Mouse gestures for text selection**: declare `#[unsafe(method(mouseDown:))]`,
+  `#[unsafe(method(mouseDragged:))]` and `#[unsafe(method(mouseUp:))]` on the view;
+  AppKit delivers the whole press/drag/release sequence that began in the view back
+  to that view, so `mouseUp:` is the drag's finish without any tracking area. Read
+  `clickCount()` for the double-click (select whole lines). A press is observed by
+  BOTH `mouseDown:` and a global `LeftMouseDown` monitor, so a monitor-driven
+  hit-test must be gated on an ownership flag or the same press routes twice.
+  `NSEvent::mouseLocation()` is the absolute pointer point for the monitor path.
 
 ## Geometry / drawing (objc2-core-graphics)
 
@@ -174,6 +224,49 @@ let joined = loop_.spawn();         // thread "PTY reader"; returns JoinHandle<(
   `Config::default()` is fine.
 - `Term::grid() -> &Grid<Cell>`; `Grid::display_iter()` iterates the viewport
   top-left → bottom-right; `grid.display_offset()` = scrollback offset.
+- **`Grid` rows are addressed relative to the LIVE viewport**, not from the top of
+  the buffer: `Storage::compute_index(requested)` maps `Line(visible_lines - 1 - k)`
+  to the ring slot `k` below the bottom, so `Line(rows - 1)` is the live bottom row,
+  `Line(0)` the live top row, and NEGATIVE lines are scrollback. Copy a scrolled
+  viewport with `grid[Line(line - display_offset)]` — identical to the public
+  `term::viewport_to_point(display_offset, Point<usize>)`, and why
+  `Term::render_lines` walks rows in descending grid order. `offset + line` reads
+  BELOW the viewport (no older content, and `debug_assert!(requested.0 <
+  visible_lines)` / `positive < len` fires past the bottom). Verified on 0.26.0 in
+  a pure `Term` (4 rows, 7 lines written, `Scroll::Delta(+4)` → viewport
+  `['A','B','C','D']` via `line - offset`).
+- `Scroll::Delta(n)` RAISES `display_offset` for positive `n` (shows older
+  content) and clamps to `history_size()`; `Grid::scroll_display` also raises it
+  while scrolling if `display_offset != 0` when new output arrives.
+- **Selection is the crate's own, and `Term::selection: Option<Selection>` is a
+  public field**: `Selection::new(ty, point, side)`, `update(point, side)`,
+  `include_all()` (squares the sides so the cell under the release is included),
+  `is_empty()`, `to_range(&term) -> Option<SelectionRange>`. Author it in GRID
+  points: `term::viewport_to_point(display_offset, Point<usize>)` converts a
+  viewport row, `term::point_to_viewport(offset, Point<i32>)` converts back, and
+  they are exact inverses (pinned by a pure test).
+  Gotchas, all verified on 0.26.0:
+  - `is_empty()` for `Simple` is ONLY start == end, or Right→Left on adjacent
+    columns. After `include_all()` a press-and-release on ONE cell is NOT empty —
+    it selects that one cell. Do not assume "a click selects nothing".
+  - `to_range` returns `None` when `end.point.line > term.topmost_line()` (the
+    gesture's row has aged out) and clamps both ends to the grid.
+  - `Term::selection_to_string()` does the real extraction: wrapped lines join,
+    a range reaching the last column contributes a newline, trailing blanks of an
+    unwrapped line are trimmed, `Lines` mode appends a newline, wide-char spacers
+    are skipped. Build clipboard text from it, never from the rendered snapshot.
+  - The crate owns reflow: `Term::resize` clears the selection on a COLUMN change
+    and `Selection::rotate`s it on a line-count change; `Grid::scroll_display` does
+    NOT touch it, which is why a grid-point selection must be re-projected onto the
+    viewport every frame instead of cached as screen rows.
+  - Highlighting per cell is a renderer concern: evaluate `SelectionRange::contains`
+    row by row once per frame (the column rule is line-conditional, and a block
+    keeps both columns on every row).
+- Writing lines in a test: `Handler::input` + `Handler::linefeed` (import
+  `alacritty_terminal::vte::ansi::Handler` — `input`/`linefeed` are trait methods,
+  not inherent). `linefeed` only advances while `cursor.line + 1 < screen_lines`,
+  so the trailing linefeed scrolls and leaves the bottom row blank; add
+  `carriage_return()` per line to keep markers in column 0.
 - `Cell { c: char, fg: Color, bg: Color, flags: Flags, extra: Option<Arc<CellExtra>> }`
   with `Color ∈ {Named(NamedColor), Spec(Rgb), Indexed(u8)}`, `Rgb{r,g,b}`,
   `Flags` bitflags: INVERSE 1, BOLD 2, ITALIC 4, UNDERLINE 8, WIDE_CHAR 0x20,
@@ -189,9 +282,19 @@ let joined = loop_.spawn();         // thread "PTY reader"; returns JoinHandle<(
   under one short lock scope, release, then draw.
 - `EventLoopSender` is `Clone` but NOT `Send`/`Sync` → keep all senders in one
   main-thread struct, never cross a thread boundary.
-- `tty::new` already resolves `getpwuid(getuid()).pw_shell` and spawns it with
-  `-l -i` and `TERM=xterm-256color` + IUTF8; passing `Options.shell = None`
-  gives exactly the required login-shell behavior.
+- `tty::new` resolves `getpwuid(getuid()).pw_shell` when `Options.shell` is
+  `None`, but spawns `login -flp … /bin/zsh -fc …`, so we pass
+  `Shell::new(pw_shell, ["-l", "-i"])` ourselves.
+- `tty::from_fd` sets ONLY `ALACRITTY_WINDOW_ID`, `USER`, `HOME`, `WINDOWID`
+  (all pw-derived) and then `Options.env`, applied LAST and additive. It does
+  NOT set `TERM`/`COLORTERM`: `tty::setup_env` exists and would pick
+  `alacritty`/`xterm-256color` + `truecolor`, but nothing inside
+  `alacritty_terminal` calls it (verified against 0.26.0 — only the bin crate
+  does), so the child otherwise inherits OUR `TERM`, which is `dumb`/unset when
+  launched from launchd. `clear`/`reset` then emit zero bytes. `terminal.rs`
+  therefore supplies `TERM` (terminfo-validated) and `COLORTERM=truecolor`
+  through `Options.env` per session — never via `env::set_var`, which would
+  mutate the whole process.
 - `tty::Pty` owns the child; `Pty::child()` gives the `Child` (pid). SIGTERM on
   quit: use `nix`/`libc::kill` on that pid.
 

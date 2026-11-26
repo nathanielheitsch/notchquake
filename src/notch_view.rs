@@ -15,14 +15,19 @@
 use crate::animation::Spring;
 use crate::consts::{BOTTOM_CORNER_RADIUS, CLOSED_HEIGHT, NOTCH_WIDTH, PANEL_HEIGHT};
 use crate::effects::{
-    SettingsState, animation_active, displayed, motion_frame, selection_after_removal,
+    SettingsState, animation_active, display_scale, displayed, motion_frame,
+    selection_after_removal,
 };
 use crate::font::{metrics, monospace_with, resolve_monospace, ui_font};
 use crate::input::{self, Command, Context, Modifiers, Route};
-use crate::render::{GRID_PAD, GRID_TOP_PAD, draw_grid};
+use crate::render::{
+    GRID_PAD, GRID_TOP_PAD, draw_grid, grid_column_at, grid_column_at_clamped, grid_row_at,
+    grid_row_at_clamped, used_columns,
+};
 use crate::settings::{EditPhase, PersistenceError, Settings, SettingsError, SettingsSnapshot};
 use crate::settings_window::SettingsOwner;
 use crate::terminal::{OscSnapshot, Session};
+use alacritty_terminal::selection::SelectionType;
 use core::ffi::c_double;
 use objc2::AnyThread;
 use objc2::ClassType;
@@ -46,7 +51,7 @@ use objc2_core_text::{
     CTFont, CTLine, CTLineTruncationType, kCTFontAttributeName,
     kCTForegroundColorFromContextAttributeName,
 };
-use objc2_foundation::{MainThreadMarker, NSObjectProtocol, NSPoint, NSRect, NSSize};
+use objc2_foundation::{MainThreadMarker, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 use std::cell::OnceCell;
 use std::cell::{Cell, RefCell};
 
@@ -204,12 +209,40 @@ pub struct NotchViewIvars {
     /// re-set by `reposition` on a display change. Every centring expression is
     /// `(canvas ± w) / 2`, so draw and hit-testing share one geometry source.
     canvas: Cell<f64>,
+    /// Display-geometry scales, ABSOLUTE ratios against the startup base
+    /// (canvas / base_canvas, screen_height / base_screen_height). They are
+    /// RECOMPUTED, never multiplied, at every geometry change: a multiplicative
+    /// accumulator compounds when a display change (reposition) moves the
+    /// canvas without touching the scale, so repeated toggles across displays
+    /// drift the open silhouette further from the user's preference.
+    width_scale: Cell<f64>,
+    height_scale: Cell<f64>,
+    /// The canvas the panel was sized to at startup: the base for width_scale.
+    base_canvas: Cell<f64>,
+    /// The notch display height at startup: the base for height_scale.
+    base_screen_height: Cell<f64>,
+    /// The LIVE notch display height, refreshed by move_to_mouse_display AND
+    /// reposition. It is the ceiling for the open height (see
+    /// Settings::effective_open_height); a stale value lets a tall display's
+    /// preference paint past a short display.
+    screen_height: Cell<f64>,
     backing_scale: Cell<f64>,
-    // Wheel-scroll state: `scroll` is the whole lines already applied to the
-    // selected session's display_offset; `scroll_pts` carries the leftover
-    // fractional wheel points between events. Reset on collapse.
-    scroll: Cell<i32>,
+    // Wheel-scroll state, carried between wheel events. A precise (trackpad /
+    // magic-mouse) gesture delivers sub-line point deltas, so the leftover
+    // fraction of a line must survive from one event to the next; `scroll_pts`
+    // holds exactly that. A LEGACY (mouse-wheel) event already reports whole
+    // lines and carries nothing. The scrolled position itself is NOT mirrored
+    // here — the grid's own `display_offset` is the single source of truth (see
+    // `apply_scroll_lines`). Reset on collapse.
     scroll_pts: Cell<f64>,
+    /// True while a grid-selection drag owns the pointer: `mouseDown:` on the
+    /// terminal grid opens the selection, `mouseDragged:` extends it, and
+    /// `mouseUp:` finishes it. It is ALSO an ownership flag: while set, the
+    /// global click monitor must not route the same press to the tab/gear/pill
+    /// hit-test, and `collapse` must not dismiss the panel out from under the
+    /// gesture. Cleared by `mouseUp:`, `clear_text_selection`, and every tab or
+    /// session change.
+    selecting: Cell<bool>,
     /// Immutable snapshots; no borrow may cross an AppKit callback.
     settings: RefCell<SettingsState>,
     reduce_motion: Cell<bool>,
@@ -260,9 +293,15 @@ define_class!(
             };
             ivars.last_time.set(now);
 
+            // The height bound is the DISPLAY, not just the window canvas: a
+            // panel on a screen shorter than PANEL_HEIGHT must never settle (or
+            // overshoot) with its chin below the bottom edge. `draw` applies the
+            // same `height_bound`, so the painted silhouette, `ivars.height`, and
+            // the grid hit-test all agree on one ceiling.
             let (height, width) = motion_frame(
                 &ivars.spring, &ivars.width_spring, delta, ivars.reduce_motion.get(),
-                ivars.notch.get(), (ivars.canvas.get(), PANEL_HEIGHT),
+                ivars.notch.get(),
+                (ivars.canvas.get(), height_bound(ivars.screen_height.get())),
             );
             ivars.height.set(height);
             ivars.width.set(width);
@@ -324,6 +363,18 @@ define_class!(
         // `locationInWindow` is already in this view's y-up panel-local space
         // (the view fills the panel), so convert to a screen point and reuse
         // the shared hit-test.
+        //
+        // A point that lands on the terminal GRID opens a text selection
+        // instead of routing to the click hit-test: the grid has no other
+        // affordance, and every other target (pill, gear, `+`, tabs, `×`) is
+        // checked by `click_at_screen_point` when the grid mapping returns
+        // `None`. `clickCount >= 2` selects the whole line.
+        //
+        // A press that ALREADY owns an in-flight selection ends it instead of
+        // opening a second one, and still consumes the event: a second press
+        // inside the grid belongs to the same gesture, and forwarding it to
+        // `click_at_screen_point` would route it by position — selecting the tab
+        // under the cursor or opening the settings window underneath a drag.
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
             let panel = match self.as_super().window() {
@@ -332,8 +383,35 @@ define_class!(
             };
             let frame = panel.frame();
             let loc = event.locationInWindow();
+            if self.ivars().selecting.get() {
+                self.finish_grid_selection();
+                return;
+            }
+            if self.begin_grid_selection(loc.x, loc.y, event.clickCount() as usize) {
+                return;
+            }
             let screen = NSPoint::new(frame.origin.x + loc.x, frame.origin.y + loc.y);
             self.click_at_screen_point(&screen);
+        }
+
+        // Drag inside an open selection extends it. Any other drag keeps the
+        // pre-existing hover bookkeeping (dragging over the strip still
+        // highlights tabs), so this override cannot swallow the tab behaviour.
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, event: &NSEvent) {
+            if self.extend_grid_selection(event.locationInWindow()) {
+                return;
+            }
+            self.update_hover(event);
+        }
+
+        // SAFETY: `mouseUp:` is the `NSResponder` hook `- (void)mouseUp:(NSEvent *)`;
+        // the signature matches and the event is only read here. AppKit delivers
+        // the release of a drag that began in this view to this view, which is
+        // what makes it the finish of a grid selection.
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, _event: &NSEvent) {
+            self.finish_grid_selection();
         }
 
         // Hover: the panel becomes the key window on click (see Item 1), and
@@ -345,17 +423,57 @@ define_class!(
             self.update_hover(event);
         }
 
-        #[unsafe(method(mouseDragged:))]
-        fn mouse_dragged(&self, event: &NSEvent) {
-            self.update_hover(event);
-        }
-
         #[unsafe(method(mouseExited:))]
         fn mouse_exited(&self, _event: &NSEvent) {
             let ivars = self.ivars();
             if ivars.hovered.get().is_some() {
                 ivars.hovered.set(None);
                 self.mark_dirty();
+            }
+        }
+
+        // SAFETY: `scrollWheel:` is the `NSResponder` hook
+        // `- (void)scrollWheel:(NSEvent *)event`; the signature matches, and the
+        // event argument is only read inside this call. Overriding it carries no
+        // subclassing requirement, so the `define_class!` SAFETY note above still
+        // holds.
+        //
+        // Wheel scroll over the panel. AppKit routes `scrollWheel:` to the view
+        // under the cursor, so this is the PRIMARY path; the global monitor in
+        // `main.rs` is the fallback for gestures delivered elsewhere (pointer over
+        // the transparent margin, or outside this app's windows). The two paths
+        // cannot double-scroll one gesture, because AppKit sends a scroll event to
+        // exactly one target.
+        //
+        // The event is consumed rather than forwarded up the responder chain: this
+        // panel has nothing else to scroll, and propagation would only reach the
+        // window's own scroll handling.
+        #[unsafe(method(scrollWheel:))]
+        fn scroll_wheel_event(&self, event: &NSEvent) {
+            let ivars = self.ivars();
+            if !scrollable(ivars.height.get()) {
+                return;
+            }
+            // The cached row metric only; deliberately NOT `ensure_font` — this is
+            // a per-event path, and a precise event with no metric just accumulates
+            // points (see `scroll_viewport`) until the next draw resolves the font.
+            //
+            // `isDirectionInvertedFromDevice()` is read HERE and threaded into the
+            // shared mapping so the scroll-direction preference is handled in the
+            // one place (`scroll_direction_delta`) rather than separately per path.
+            // Do NOT pre-negate the delta at this site: AppKit already folded the
+            // preference into it, so negating here would invert it back.
+            let cell_height = ivars.cell.get().map(|(_, height)| height);
+            let (lines, carry) = scroll_viewport(
+                event.hasPreciseScrollingDeltas(),
+                event.isDirectionInvertedFromDevice(),
+                event.scrollingDeltaY(),
+                cell_height,
+                ivars.scroll_pts.get(),
+            );
+            ivars.scroll_pts.set(carry);
+            if lines != 0 {
+                self.apply_scroll_lines(lines);
             }
         }
 
@@ -456,8 +574,18 @@ fn draw(ctx: Option<&CGContext>, height: CGFloat, width: CGFloat, ivars: &NotchV
     let w = if width < 1.0 { 1.0 } else { width };
 
     // This non-layer-backed view uses y-up canvas coordinates.
-    // Clone the immutable snapshot, then release the state borrow before drawing.
-    let settings = ivars.settings.borrow().current.clone();
+    // Clone the immutable snapshot, scale it to the current display, and clamp
+    // it to what that display can show (`scaled_settings`): the open height a
+    // preference stored on a tall display would otherwise aim the silhouette,
+    // and the PTY rows derived from it, past the bottom of a shorter screen.
+    let settings = scaled_settings(ivars);
+    // The silhouette is ALSO bounded by the display, not just the window canvas.
+    // `drawRect:` already clamps the height it passes here to `height_bound`, but
+    // `draw` is where geometry is painted, so it re-applies the ceiling: no
+    // caller can paint a chin below the bottom edge of a screen shorter than
+    // PANEL_HEIGHT.
+    let paint_bound = height_bound(ivars.screen_height.get());
+    let h = h.min(paint_bound);
 
     // The canvas (panel window) width: the other half of every centring
     // expression `(canvas ± w) / 2`. Read from the ivar so draw, hit-testing
@@ -507,7 +635,8 @@ fn draw(ctx: Option<&CGContext>, height: CGFloat, width: CGFloat, ivars: &NotchV
         if sessions.is_empty() && ivars.spring.target_value() > CLOSED_HEIGHT + 1.0 {
             let count = if ivars.spawned.get() { 1 } else { INITIAL_TABS };
             ivars.spawned.set(true);
-            let (rows, columns, scrollback) = grid_dims(cell, header, &settings, canvas);
+            let (rows, columns, scrollback) =
+                grid_dims(cell, header, &settings, canvas, ivars.screen_height.get());
             let pixels = cell_pixels(cell, ivars.backing_scale.get());
             sessions = (0..count)
                 .map(|_| Session::new(rows, columns, pixels.0, pixels.1, scrollback))
@@ -544,11 +673,17 @@ fn draw(ctx: Option<&CGContext>, height: CGFloat, width: CGFloat, ivars: &NotchV
         // now, so the panel only ever draws the terminal.
         match ivars.selected.get().and_then(|i| sessions.get(i)) {
             Some(session) => {
-                let grid = session.snapshot(&settings.palette());
+                // The selection is re-projected onto the CURRENT viewport every
+                // frame, so the highlight follows the text when the wheel moves
+                // the viewport and disappears when the selection scrolls out.
+                let spans = session.selected_spans();
+                let grid = session.snapshot(&settings.palette(), spans.as_deref());
                 // The grid is laid out inside the LIVE silhouette: `grid_x0` is
                 // canvas-relative (the silhouette's left edge plus `GRID_PAD`), and
                 // `grid_usable` is the silhouette's inner width — the columns the
                 // session baked from `settings.open_width` are centred in it.
+                // Mouse hit-testing derives the SAME pair (see `grid_cell_at`), so
+                // a click can only ever address a cell that was painted.
                 let grid_x0 = (canvas - w) / 2.0 + GRID_PAD;
                 let grid_usable = w - 2.0 * GRID_PAD;
                 draw_grid(
@@ -1170,19 +1305,147 @@ fn font_invalidate(ivars: &NotchViewIvars) {
     ivars.cell.set(None);
 }
 
-/// Split accumulated wheel points into `(whole lines to scroll, points to keep)`.
+/// True when a PANEL-LOCAL point (y-up, panel-frame origin) falls inside the
+/// silhouette at the current geometry: the horizontal extent of the terminal
+/// and the vertical band the panel actually occupies.
+///
+/// Same region `click_at_screen_point` hit-tests, extracted so the wheel
+/// FALLBACK path can gate on it too. Without that gate the global ScrollWheel
+/// monitor would scroll the notch while the pointer sits over some other app
+/// halfway across the screen — stealing a gesture that belongs to that app.
+/// Pure, so the region is pinned without AppKit.
+fn in_silhouette(x: CGFloat, y: CGFloat, height: CGFloat, width: CGFloat, canvas: CGFloat) -> bool {
+    let top = PANEL_HEIGHT - height;
+    let (sx0, sx1) = ((canvas - width) / 2.0, (canvas + width) / 2.0);
+    x >= sx0 && x <= sx1 && y >= top && y <= PANEL_HEIGHT
+}
+
+/// Ceiling on unconverted wheel points held while the grid row metric is
+/// unavailable (a font preview invalidates the cache and defers the resize).
+/// ~32 rows: enough that a gesture through that window is not lost, small
+/// enough that it cannot jump the viewport to the top of the history at once.
+const SCROLL_CARRY_MAX_POINTS: CGFloat = 512.0;
+
+/// True when the panel is tall enough for the grid to be visible at all. BOTH
+/// wheel entry points share this gate so a closed or collapsing panel never
+/// consumes a gesture that belongs to whatever is behind it.
+fn scrollable(height: CGFloat) -> bool {
+    height > CLOSED_HEIGHT + TAB_INSET + TAB_HEIGHT
+}
+
+/// Reconcile one AppKit scroll delta with the user's scroll-direction preference.
+///
+/// `NSEvent.h` states the contract this seam exists to honour: "The user may
+/// choose to change the scrolling behavior such that it feels like they are
+/// moving the content instead of the scroll bar. To accomplish this, deltaX/Y
+/// and scrollingDeltaX/Y are automatically inverted for NSEventScrollWheel
+/// events according to the user's preferences. However, for some uses, the
+/// behavior should not respect the user preference. This method allows you to
+/// determine when the event has been inverted and compensate by multiplying -1
+/// if needed." `NSEvent::isDirectionInvertedFromDevice()` therefore reports that
+/// AppKit HAS ALREADY folded the preference into the delivered delta.
+///
+/// The correct normalization for a terminal — which SHOULD follow the user's
+/// setting — is therefore a pass-through. Multiplying by `-1` when the flag is
+/// set would undo AppKit's inversion and make the notch scroll AGAINST the
+/// system preference: the double-inversion this single seam exists to prevent.
+/// The flag is read and threaded from BOTH entry points (the view's
+/// `scrollWheel:` override and the global `ScrollWheel` monitor in `main.rs`) so
+/// that this one function is the only place a compensation could ever be
+/// introduced, and pure tests pin the mapping for both flag values.
+///
+/// Why this cannot be reproduced with synthetic events: measured on macOS 26, a
+/// `CGEventCreateScrollWheelEvent`-derived `NSEvent` reports
+/// `isDirectionInvertedFromDevice == false` and an un-negated delta even with
+/// `com.apple.swipescrolldirection` forced true, because the inversion is applied
+/// upstream on the real device stream before AppKit builds the event. A
+/// real-device trace (a temporary instrumented build driven by a real user
+/// gesture, 640 events — see AGENTS.md lesson 63) confirmed the
+/// natural-scrolling-OFF case end to end: `inverted=false`, un-negated delta,
+/// correct direction. A machine with the setting ON still owes the same real
+/// pass.
+fn scroll_direction_delta(device_inverted: bool, delta_y: CGFloat) -> CGFloat {
+    // Consumed without altering the delta: AppKit's inversion is already in it.
+    // Kept as an explicit parameter so any future compensation stays visible,
+    // singular, and covered by `scroll_direction_flag_never_double_inverts`.
+    let _ = device_inverted;
+    delta_y
+}
+
+/// Turn one AppKit scroll event into `(lines of scrollback to apply, points to
+/// carry to the next event), where `lines` > 0 shows OLDER content.
+///
+/// `device_inverted` is `NSEvent::isDirectionInvertedFromDevice()` for the event
+/// being mapped — the user's "Scroll direction: natural" preference as AppKit
+/// reports it per scroll event. BOTH wheel entry points thread it here and it is
+/// consumed in exactly ONE place, [`scroll_direction_delta`] above, so the two
+/// paths cannot disagree about direction and the preference cannot be applied
+/// twice. See that function for what the flag does and does not require.
+///
+/// The two delta kinds must never be mixed:
+///
+/// - `precise` (trackpad, Magic Mouse, any continuous gesture):
+///   `scrollingDeltaY` is in POINTS, so it is divided by the grid row height and
+///   the sub-line remainder is carried in `pts`. That accumulation is what makes
+///   a trackpad glide instead of only reacting to every ~16th event.
+/// - legacy (an ordinary mouse wheel): `scrollingDeltaY` is a count of ROWS/LINES
+///   already. Dividing it by the cell height (~16pt) turns one notch into
+///   `trunc(3/16) == 0` lines — exactly the reported "mouse wheel does nothing"
+///   symptom. It is used as a line count directly, which matches AppKit's own
+///   guidance ("when `hasPreciseScrollingDeltas` returns NO, multiply the value
+///   by line or row height") and a real `NSScrollView`: a legacy `deltaY = ±10`
+///   moves its clip view exactly 10 points — one notch, one step, independent of
+///   the cell metric.
+///
+/// Sign: Apple reports a positive delta as the gesture that reveals content BELOW
+/// the viewport (newer), while `alacritty_terminal`'s `Scroll::Delta(+n)` raises
+/// `display_offset`, which shows OLDER content. So the line count is negated
+/// here — the single place the two conventions are reconciled.
 ///
 /// Pure and panic-free: a non-finite or non-positive `cell_height` — which is
 /// what a font-size preview leaves behind, because `font_invalidate` drops the
 /// cached cell while the grid resize waits for its deadline — yields no motion
-/// and preserves the accumulated points for the next event instead of dividing
-/// by zero or unwrapping an empty cache.
-fn scroll_lines(cell_height: CGFloat, pts: CGFloat) -> (i32, CGFloat) {
-    if cell_height.is_finite() && cell_height > 0.0 {
-        let lines = (pts / cell_height).trunc() as i32;
-        (lines, pts - lines as f64 * cell_height)
+/// for a precise event and preserves the accumulated points instead of dividing
+/// by zero or unwrapping an empty cache. A legacy event needs no metric at all,
+/// so a mouse wheel keeps working through that window.
+fn scroll_viewport(
+    precise: bool,
+    device_inverted: bool,
+    delta_y: CGFloat,
+    cell_height: Option<CGFloat>,
+    pts: CGFloat,
+) -> (i32, CGFloat) {
+    // The one direction normalization, ahead of the precise/legacy split, so the
+    // preference can be applied at most once and identically to both delta kinds.
+    let delta_y = scroll_direction_delta(device_inverted, delta_y);
+    if !delta_y.is_finite() {
+        return (0, pts);
+    }
+    if precise {
+        match cell_height {
+            Some(h) if h.is_finite() && h > 0.0 => {
+                let total = pts - delta_y;
+                let lines = (total / h).trunc() as i32;
+                (lines, total - lines as f64 * h)
+            }
+            // No usable metric yet (invalidated cache): accumulate the gesture
+            // rather than divide, so it is not lost. Bounded, because the metric
+            // can stay absent across a whole preview deadline — an unbounded
+            // accumulator would then teleport the viewport to the top of the
+            // history the moment a metric returns.
+            _ => (
+                0,
+                (pts - delta_y).clamp(-SCROLL_CARRY_MAX_POINTS, SCROLL_CARRY_MAX_POINTS),
+            ),
+        }
     } else {
-        (0, pts)
+        // Whole lines. Nothing is carried, and the accumulator is cleared so a
+        // stale precise fraction cannot stack onto a wheel notch. A device that
+        // reports SUB-notch deltas reports them as precise (see the measured
+        // probe in AGENTS.md lesson 59), so rounding here cannot stall a real
+        // wheel; a hypothetical fractional-legacy stream would need its own
+        // row-unit accumulator, which is deliberately not added.
+        (-delta_y.round() as i32, 0.0)
     }
 }
 
@@ -1198,22 +1461,121 @@ fn scroll_lines(cell_height: CGFloat, pts: CGFloat) -> (i32, CGFloat) {
 /// half-width sessions. `draw_grid` gets the live width (x0/usable) for
 /// painting; a session's row/col count is baked at spawn and then kept in step
 /// with the knob by `apply_settings`' live `Session::resize` (see that seam).
+///
+/// Rows come from the EFFECTIVE open height for the same reason: the raw
+/// preference is validated against the compile-time canvas (`PANEL_HEIGHT`), not
+/// against the display it is actually on, so a preference stored on a tall
+/// display would otherwise produce PTY rows that can never be painted on a short
+/// one — the shell would wrap and scroll inside an invisible region. `display_height`
+/// is the LIVE notch display height, so the row count and the painted silhouette
+/// answer to the same clamped number.
 fn grid_dims(
     cell: (CGFloat, CGFloat),
     header: CGFloat,
     settings: &Settings,
     canvas: CGFloat,
+    display_height: CGFloat,
 ) -> (usize, usize, usize) {
     let (cell_width, cell_height) = cell;
     let usable = settings.effective_open_width(canvas) - 2.0 * GRID_PAD;
     let columns = ((usable / cell_width).floor() as usize).max(1);
-    let rows = (((settings.open_height - header - GRID_TOP_PAD - TAB_HEIGHT - 2.0 * TAB_INSET)
-        / cell_height)
-        .floor() as usize)
-        .max(1);
+    let open_height = settings.effective_open_height(display_height);
+    let rows =
+        (((open_height - header - GRID_TOP_PAD - TAB_HEIGHT - 2.0 * TAB_INSET) / cell_height)
+            .floor() as usize)
+            .max(1);
     // Scrollback is a settings knob now (plan A #12): the `BNT_SCROLLBACK`
     // env override it replaces is gone, so the panel is the only control.
     (rows, columns, settings.scrollback_lines)
+}
+
+/// The tallest silhouette the panel may occupy on the current display: the
+/// window canvas, but never more than the display itself. A `PANEL_HEIGHT`
+/// (620pt) silhouette on a 480pt display would paint below the screen edge and
+/// leave PTY rows that exist but are never drawn, so the animation bounds and
+/// the paint pass share this one ceiling.
+///
+/// A degenerate display height (non-finite or non-positive) falls back to
+/// `PANEL_HEIGHT` — the compile-time canvas — rather than collapsing the panel
+/// to zero height.
+fn height_bound(display_height: CGFloat) -> CGFloat {
+    if display_height.is_finite() && display_height > 0.0 {
+        PANEL_HEIGHT.min(display_height)
+    } else {
+        PANEL_HEIGHT
+    }
+}
+
+/// The settings the panel paints and resizes with: the RAW snapshot scaled to
+/// the current display. ONE function applies both scales, so a consumer cannot
+/// apply the width scale and forget the height scale (or vice versa).
+fn scaled_settings(ivars: &NotchViewIvars) -> Settings {
+    let mut settings = (*ivars.settings.borrow().current).clone();
+    settings.open_width *= ivars.width_scale.get();
+    settings.open_height *= ivars.height_scale.get();
+    settings
+}
+
+/// Everything a grid hit-test needs, read from the same ivars the frame was
+/// painted with. Bundled as a struct so a call site cannot mix up the row/column
+/// counts with the geometry (a tuple of four floats plus two `usize`s is exactly
+/// the kind of argument list that gets transposed).
+pub struct GridGeometry {
+    pub height: CGFloat,
+    pub width: CGFloat,
+    pub cell: (CGFloat, CGFloat),
+    pub header: CGFloat,
+    pub rows: usize,
+    pub columns: usize,
+}
+
+/// Map a panel-local point (y-up, panel-frame origin) to the selected session's
+/// grid `(row, column)`, or `None` when the point is not on painted terminal
+/// text.
+///
+/// Every input here is the SAME value the frame was painted with: `height`/`width`
+/// from the springs, `canvas` from the ivar, the cell metric from the font cache,
+/// `header_height`, and `grid_x0`/`grid_usable` — the identical expressions
+/// `draw` hands to `draw_grid`, and `used_columns` is the identical column clamp
+/// the renderer uses. So a click can only ever address a cell that exists on
+/// screen, and hit-testing cannot drift from painting (the invariant the tab
+/// strip already keeps with `tab_strip`).
+///
+/// `clamp` is for drags: a pointer pulled past the grid's edges selects to those
+/// edges instead of dropping the gesture.
+fn grid_cell_at(
+    x: CGFloat,
+    y: CGFloat,
+    geometry: &GridGeometry,
+    canvas: CGFloat,
+    clamp: bool,
+) -> Option<(usize, usize)> {
+    let cell = geometry.cell;
+    let grid_x0 = (canvas - geometry.width) / 2.0 + GRID_PAD;
+    let used = used_columns(geometry.width - 2.0 * GRID_PAD, cell.0, geometry.columns);
+    let row = if clamp {
+        grid_row_at_clamped(y, cell.1, geometry.height, geometry.header)?
+    } else {
+        grid_row_at(y, cell.1, geometry.height, geometry.header)?
+    };
+    let column = if clamp {
+        grid_column_at_clamped(x, grid_x0, cell.0, used)?
+    } else {
+        grid_column_at(x, grid_x0, cell.0, used)?
+    };
+    // The session's own grid is the authority on rows: the visible row count can
+    // exceed it mid-animation. A press below the last row is not a cell, but a
+    // DRAG past it selects the last row (select-to-edge, like every terminal).
+    if row >= geometry.rows {
+        return if geometry.rows == 0 {
+            None
+        } else if clamp {
+            Some((geometry.rows - 1, column))
+        } else {
+            None
+        };
+    }
+    Some((row, column))
 }
 
 fn cell_pixels(cell: (CGFloat, CGFloat), scale: CGFloat) -> (CGFloat, CGFloat) {
@@ -1228,6 +1590,10 @@ impl NotchView {
             status.push(format!("{warning}; using Menlo"));
             settings.font_family = "Menlo".into();
         }
+        let initial_canvas = crate::window::canvas_size(mtm);
+        let initial_screen_height = crate::window::notch_screen(mtm)
+            .map(|screen| screen.frame().size.height)
+            .unwrap_or(PANEL_HEIGHT);
         let this = Self::alloc(mtm).set_ivars(NotchViewIvars {
             spring: Spring::new(CLOSED_HEIGHT),
             width_spring: Spring::new(NOTCH_WIDTH),
@@ -1246,10 +1612,18 @@ impl NotchView {
             hint_font: OnceCell::new(),
             tracking: Cell::new(vec![]),
             tracking_canvas: Cell::new(0.0),
-            canvas: Cell::new(crate::window::canvas_size(mtm)),
+            canvas: Cell::new(initial_canvas),
+            // The startup geometry is the BASE both scales divide by. It is
+            // never updated, so a scale is always an absolute ratio against the
+            // size the raw preferences were stored for.
+            base_canvas: Cell::new(initial_canvas),
+            base_screen_height: Cell::new(initial_screen_height),
+            width_scale: Cell::new(1.0),
+            height_scale: Cell::new(1.0),
+            screen_height: Cell::new(initial_screen_height),
             backing_scale: Cell::new(1.0),
-            scroll: Cell::new(0),
             scroll_pts: Cell::new(0.0),
+            selecting: Cell::new(false),
             settings: RefCell::new(SettingsState::new(settings, status)),
             reduce_motion: Cell::new(
                 NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion(),
@@ -1263,6 +1637,38 @@ impl NotchView {
         unsafe { msg_send![super(this), init] }
     }
 
+    /// Recompute both display scales from the LIVE geometry against the startup
+    /// base. Absolute by construction: calling this after ANY geometry change
+    /// (`move_to_mouse_display`, `reposition`) leaves the scale equal to
+    /// `live / base`, so it cannot compound across repeated display changes.
+    /// Junk values resolve to 1.0 through `display_scale`.
+    fn refresh_display_scales(&self) {
+        let ivars = self.ivars();
+        ivars
+            .width_scale
+            .set(display_scale(ivars.canvas.get(), ivars.base_canvas.get()));
+        ivars.height_scale.set(display_scale(
+            ivars.screen_height.get(),
+            ivars.base_screen_height.get(),
+        ));
+    }
+
+    /// The settings the panel aims at: raw preferences scaled to the current
+    /// display. See the module-level `scaled_settings`.
+    fn display_settings(&self) -> Settings {
+        scaled_settings(self.ivars())
+    }
+
+    /// The open-height target for the current display: scaled preference
+    /// clamped into the live display height. Every open path (hotkey toggle,
+    /// pill click, `+`, settings change, `set_notch`) must go through here, so
+    /// no path can aim the spring at an off-display height.
+    fn open_height_target(&self) -> f64 {
+        let ivars = self.ivars();
+        self.display_settings()
+            .effective_open_height(ivars.screen_height.get())
+    }
+
     /// Sets the measured physical notch size, used as the closed size.
     pub fn set_notch(&self, size: (CGFloat, CGFloat)) {
         let ivars = self.ivars();
@@ -1272,21 +1678,25 @@ impl NotchView {
             ivars.backing_scale.set(window.backingScaleFactor());
         }
         let target = if open {
-            self.current_settings().open_height
+            self.open_height_target()
         } else {
             size.1
         };
         self.set_target(target);
     }
 
-    /// Retarget both springs without resetting position or velocity.
+    /// Retarget both springs without resetting position or velocity. The open
+    /// height goes through `open_height_target` and the height bound, so a
+    /// preference stored on a taller display cannot aim the spring past the
+    /// display the panel currently sits on.
     pub fn set_target(&self, target: f64) {
         let ivars = self.ivars();
         let was_open = self.is_open();
         let open = target > ivars.notch.get().1 + 1.0;
-        let height = displayed(target, ivars.notch.get().1, PANEL_HEIGHT);
+        let bound = height_bound(ivars.screen_height.get());
+        let height = displayed(target, ivars.notch.get().1, bound);
         let width = if open {
-            self.current_settings()
+            self.display_settings()
                 .effective_open_width(ivars.canvas.get())
         } else {
             ivars.notch.get().0
@@ -1295,11 +1705,9 @@ impl NotchView {
         ivars
             .width_spring
             .retarget(displayed(width, ivars.notch.get().0, ivars.canvas.get()));
-        ivars.height.set(displayed(
-            ivars.height.get(),
-            ivars.notch.get().1,
-            PANEL_HEIGHT,
-        ));
+        ivars
+            .height
+            .set(displayed(ivars.height.get(), ivars.notch.get().1, bound));
         ivars.width.set(displayed(
             ivars.width.get(),
             ivars.notch.get().0,
@@ -1334,7 +1742,7 @@ impl NotchView {
             0.0,
             true,
             ivars.notch.get(),
-            (ivars.canvas.get(), PANEL_HEIGHT),
+            (ivars.canvas.get(), height_bound(ivars.screen_height.get())),
         );
         ivars.height.set(h);
         ivars.width.set(w);
@@ -1350,14 +1758,53 @@ impl NotchView {
     }
 
     /// Toggles between the closed and open silhouette heights. The open
-    /// target is the settings knob (whose default is `OPEN_HEIGHT`), so a
-    /// height-% change takes effect on the very next toggle.
+    /// target is the EFFECTIVE open height (`open_height_target`, whose default
+    /// is `OPEN_HEIGHT`), so a height change takes effect on the very next
+    /// toggle. The panel first moves to the display under the pointer, which is
+    /// the same transition a closed-pill click now performs in
+    /// `click_at_screen_point` — one path, so hotkey and click cannot disagree
+    /// about which display the terminal opens on.
     pub fn toggle(&self) {
         if self.is_open() {
             self.collapse();
         } else {
+            self.move_to_mouse_display();
             self.expand();
         }
+    }
+
+    /// Move the panel to the display under the pointer, preserving the open
+    /// geometry as display-relative ratios against the STARTUP base (see
+    /// `refresh_display_scales`). The canvas AND the live screen height are both
+    /// updated before the scales are recomputed, so a subsequent resolution
+    /// change cannot leave either stale.
+    pub fn move_to_mouse_display(&self) {
+        let mtm = self.mtm();
+        let point = NSEvent::mouseLocation();
+        let Some(screen) = crate::window::screen_containing_point(mtm, point) else {
+            return;
+        };
+        let frame = screen.frame();
+        let ivars = self.ivars();
+        ivars.canvas.set(crate::window::canvas_width(&screen));
+        ivars.screen_height.set(frame.size.height);
+        self.refresh_display_scales();
+        let new_canvas = ivars.canvas.get();
+        let panel = self
+            .as_super()
+            .window()
+            .expect("a view always lives in a window");
+        let origin = crate::window::panel_origin(frame, new_canvas);
+        panel.setFrame_display(
+            NSRect::new(origin, NSSize::new(new_canvas, PANEL_HEIGHT)),
+            true,
+        );
+        self.as_super().setFrame(NSRect::new(
+            NSPoint::new(0.0, 0.0),
+            NSSize::new(new_canvas, PANEL_HEIGHT),
+        ));
+        self.set_notch(crate::window::notch_size(&screen));
+        self.mark_dirty();
     }
 
     /// The height the silhouette was last drawn at.
@@ -1424,12 +1871,18 @@ impl NotchView {
         }
         if changed {
             if geometry_changed && self.is_open() {
-                // Retarget without stealing focus from native controls. The
-                // width is the EFFECTIVE one, so a proposal carrying a stored
-                // preference wider than the canvas cannot aim the spring past
-                // the display.
-                let settings = self.current_settings();
-                ivars.spring.retarget(settings.open_height);
+                // Retarget without stealing focus from native controls. BOTH
+                // dimensions are the EFFECTIVE ones: a proposal carrying a
+                // stored preference wider than the canvas, or taller than the
+                // display, must not aim the spring past what the panel can
+                // paint — the height clamp is also what keeps the PTY row count
+                // derived in `pump_settings` in step with the silhouette.
+                let settings = self.display_settings();
+                ivars.spring.retarget(displayed(
+                    self.open_height_target(),
+                    ivars.notch.get().1,
+                    height_bound(ivars.screen_height.get()),
+                ));
                 ivars
                     .width_spring
                     .retarget(settings.effective_open_width(ivars.canvas.get()));
@@ -1459,10 +1912,15 @@ impl NotchView {
             (state.resize_due(now, self.is_open()), state.save_due(now))
         };
         if resize {
-            let settings = self.current_settings();
+            let settings = self.display_settings();
             let (_, cell) = ensure_font(ivars, &settings);
-            let (rows, columns, _) =
-                grid_dims(cell, header_height(ivars), &settings, ivars.canvas.get());
+            let (rows, columns, _) = grid_dims(
+                cell,
+                header_height(ivars),
+                &settings,
+                ivars.canvas.get(),
+                ivars.screen_height.get(),
+            );
             let mut sessions = take_sessions(ivars);
             let pixels = cell_pixels(cell, ivars.backing_scale.get());
             for session in &mut sessions {
@@ -1502,6 +1960,10 @@ impl NotchView {
                 terminal_open: self.is_open(),
                 panel_is_key: same(&key_window),
                 event_is_panel: same(&event_window),
+                // Cmd+C is only worth consuming when the selected session
+                // actually holds a selection; the routing decision is pure and
+                // lives in `input::classify`, so this only reports the state.
+                has_selection: self.has_text_selection(),
             },
             event.keyCode(),
             &text,
@@ -1532,7 +1994,7 @@ impl NotchView {
                 self.select_tab(i);
                 true
             }
-            Route::Command(Command::CopyUnavailable) => true,
+            Route::Command(Command::Copy) => self.copy_selection_to_pasteboard(),
             Route::Command(Command::Paste) => {
                 // Clipboard access only for an explicit runtime paste action.
                 let text = NSPasteboard::generalPasteboard()
@@ -1615,12 +2077,17 @@ impl NotchView {
             put_sessions(ivars, sessions);
             return;
         }
-        let (_, cell) = ensure_font(ivars, &self.current_settings());
+        // Same scaled settings and the same live display height `draw` and
+        // `pump_settings` use, so a tab spawned on a scaled or shorter display
+        // gets exactly the grid the existing tabs already have.
+        let settings = self.display_settings();
+        let (_, cell) = ensure_font(ivars, &settings);
         let (rows, columns, scrollback) = grid_dims(
             cell,
             header_height(ivars),
-            &self.current_settings(),
+            &settings,
             ivars.canvas.get(),
+            ivars.screen_height.get(),
         );
         ivars.hovered.set(None); // session indices are about to shift
         let pixels = cell_pixels(cell, ivars.backing_scale.get());
@@ -1697,16 +2164,21 @@ impl NotchView {
     /// panel never owns the click (it passes through to the window below, or
     /// — for synthetic/test clicks — is delivered to the frontmost app), so
     /// the event has no owning window in our app. Use the absolute screen mouse
-    /// location and hit-test. (Real clicks ON the panel go to `mouseDown:`
-    /// instead; the two paths don't double-fire.)
-    /// Handle a click observed by the GLOBAL mouse monitor. A non-activating
-    /// panel never owns the click (it passes through to the window below, or
-    /// — for synthetic/test clicks — is delivered to the frontmost app), so
-    /// the event has no owning window in our app. Use the absolute screen mouse
     /// location and hit-test. (Real clicks ON the panel also reach `mouseDown:`;
     /// the handlers below are idempotent — they set an explicit target rather
     /// than toggling — so a click seen by both paths lands once.)
+    ///
+    /// One exception: while a grid-selection drag owns the pointer this monitor
+    /// must do NOTHING. A press on the panel is observed by BOTH `mouseDown:` and
+    /// the global monitor (lesson 11 — the monitor sees clicks delivered to the
+    /// frontmost app), so without this gate the very press that opened a selection
+    /// would also be hit-tested by position and select the tab under the cursor,
+    /// and `select_tab` drops the selection. Dragging across the strip would then
+    /// switch tabs mid-selection.
     pub fn handle_click(&self, _event: &NSEvent) {
+        if self.ivars().selecting.get() {
+            return;
+        }
         let screen = NSEvent::mouseLocation();
         self.click_at_screen_point(&screen);
     }
@@ -1807,19 +2279,16 @@ impl NotchView {
             return;
         }
 
-        // Inside the frame but off the silhouette (transparent margin): same
-        // dismissal.
-        // Inside the frame but OFF the silhouette: same dismissal. Both gates
-        // matter now that the canvas is the whole display width — a click
-        // beside the terminal at terminal height used to fall outside the
-        // 640pt frame (collapse) and must keep collapsing; without the x gate
-        // it would fall through to the gear/tab hit-tests and do nothing.
+        // Inside the frame but OFF the silhouette (transparent margin): same
+        // dismissal. Both gates matter now that the canvas is the whole display
+        // width — a click beside the terminal at terminal height used to fall
+        // outside the 640pt frame (collapse) and must keep collapsing; without the
+        // x gate it would fall through to the gear/tab hit-tests and do nothing.
+        // Same predicate the wheel fallback uses, so the two can never drift.
         // Placed BEFORE the closed-pill arm so clicking the pill still opens.
-        let top = PANEL_HEIGHT - h;
         let w = ivars.width.get();
         let canvas = ivars.canvas.get();
-        let (sx0, sx1) = ((canvas - w) / 2.0, (canvas + w) / 2.0);
-        if x < sx0 || x > sx1 || y < top || y > PANEL_HEIGHT {
+        if !in_silhouette(x, y, h, w, canvas) {
             if open {
                 self.collapse();
             }
@@ -1827,7 +2296,19 @@ impl NotchView {
         }
 
         if !open {
-            // Closed pill: a click inside it opens (same as the hotkey).
+            // Closed pill: a click inside it opens. Route it through the SAME
+            // display transition the global hotkey uses (`toggle` ->
+            // `move_to_mouse_display`), otherwise a pill click on a second
+            // display opens the panel on the display it was placed on, not the
+            // one the user clicked: the canvas, centring, scale and notch all
+            // still describe the old display. `move_to_mouse_display` reads the
+            // absolute pointer position, so it lands on the clicked display
+            // whether the press arrived via `mouseDown:` or the global monitor;
+            // when the pointer is already on the panel's display it is a no-op
+            // apart from recomputing the (unchanged) scales. It runs BEFORE
+            // `expand` so the open target is clamped against the NEW display
+            // height, not the previous one.
+            self.move_to_mouse_display();
             self.expand();
             return;
         }
@@ -1899,19 +2380,224 @@ impl NotchView {
     /// a tab the user is looking at never keeps its blue dot (iTerm clears it
     /// on select). Every selection change goes through here so the clear
     /// cannot be forgotten by one call site.
+    ///
+    /// It also drops the TEXT selection. Each session owns its own
+    /// `Term::selection`, so the highlight would survive a tab switch inside the
+    /// now-hidden session and reappear at the same grid coordinates when the
+    /// user switched back — selecting the wrong text. Dropping it also ends an
+    /// in-flight drag, whose cell mapping belongs to the previous session's
+    /// row/column count.
     pub fn select_tab(&self, index: usize) {
         let ivars = self.ivars();
         if index >= ivars.tab_count.get() {
             return;
         }
         ivars.selected.set(Some(index));
+        ivars.selecting.set(false);
         let sessions = take_sessions(ivars);
         match sessions.get(index) {
             Some(session) => session.take_attention(),
             _ => {}
         }
         put_sessions(ivars, sessions);
+        self.clear_text_selection();
         self.mark_dirty();
+    }
+
+    /// Drop the text selection on EVERY session and end any in-flight drag.
+    ///
+    /// Called when a selection can no longer be interpreted: the panel collapses
+    /// (the grid is gone and collapse also resets `display_offset`), or sessions
+    /// are removed / reaped, where indices shift and a doomed session's
+    /// `Term::selection` must not outlive it. Column reflow is NOT handled here
+    /// — alacritty clears or rotates `Term::selection` itself in `Term::resize`
+    /// and in the scroll paths, so the grid state stays the single source of
+    /// truth (see `Session::selected_spans`).
+    pub fn clear_text_selection(&self) {
+        let ivars = self.ivars();
+        ivars.selecting.set(false);
+        let mut sessions = take_sessions(ivars);
+        for session in sessions.iter_mut() {
+            session.clear_selection();
+        }
+        put_sessions(ivars, sessions);
+    }
+
+    /// The geometry a grid hit-test needs: the cached cell metric (re-derived
+    /// through `ensure_font`, exactly like `draw`, when a font preview dropped
+    /// the cache), the header height, and the live silhouette size. `None` when
+    /// the panel is not open enough for the grid to be painted at all.
+    /// The geometry a grid hit-test needs: live silhouette `(height, width)`,
+    /// the cached cell metric (re-derived through `ensure_font`, exactly like
+    /// `draw`, when a font preview dropped the cache), the header height, and the
+    /// selected session's own `(rows, columns)`. `None` when the panel is not
+    /// open enough for the grid to be painted at all, or when no session is
+    /// selected.
+    fn grid_geometry(&self) -> Option<GridGeometry> {
+        let ivars = self.ivars();
+        let height = ivars.height.get();
+        let width = ivars.width.get();
+        if !scrollable(height) {
+            return None;
+        }
+        let settings = self.current_settings();
+        let (_, cell) = ensure_font(ivars, &settings);
+        if cell.0 <= 0.0 || cell.1 <= 0.0 || !cell.0.is_finite() || !cell.1.is_finite() {
+            return None;
+        }
+        let selected = ivars.selected.get()?;
+        let sessions = take_sessions(ivars);
+        let grid = sessions.get(selected).map(|session| session.grid_size());
+        put_sessions(ivars, sessions);
+        let (rows, columns) = grid?;
+        Some(GridGeometry {
+            height,
+            width,
+            cell,
+            header: header_height(ivars),
+            rows,
+            columns,
+        })
+    }
+
+    /// Open a text selection at a panel-local point. Returns whether the point
+    /// was consumed, so `mouseDown:` only falls through to the tab/gear/pill
+    /// hit-test for points that are NOT terminal text.
+    ///
+    /// A second click (`clickCount >= 2`) selects the whole line, which is the
+    /// terminal convention and what alacritty's `SelectionType::Lines` +
+    /// `Term::bounds_to_string` copy as full lines including newlines.
+    pub fn begin_grid_selection(&self, x: CGFloat, y: CGFloat, click_count: usize) -> bool {
+        let ivars = self.ivars();
+        // A press never opens a second selection while one is in flight;
+        // `mouse_down` finishes that drag instead.
+        if ivars.selecting.get() {
+            return true;
+        }
+        let Some(geometry) = self.grid_geometry() else {
+            return false;
+        };
+        let selected = ivars.selected.get();
+        let mut sessions = take_sessions(ivars);
+        // Two disjoint passes: resolve the cell under the pointer, then mutate
+        // that session. `sessions` is taken and put back exactly once, and no
+        // borrow of it crosses the AppKit call.
+        let cell_at = selected
+            .and_then(|i| sessions.get(i))
+            .and_then(|_| grid_cell_at(x, y, &geometry, ivars.canvas.get(), false));
+        let cell_at = match cell_at {
+            Some(cell_at) => cell_at,
+            None => {
+                put_sessions(ivars, sessions);
+                return false;
+            }
+        };
+        if let Some(session) = selected.and_then(|i| sessions.get_mut(i)) {
+            if click_count >= 2 {
+                session.select_line(cell_at.0, cell_at.1);
+            } else {
+                session.begin_selection(cell_at.0, cell_at.1, SelectionType::Simple);
+            }
+        }
+        put_sessions(ivars, sessions);
+        ivars.selecting.set(true);
+        self.mark_dirty();
+        true
+    }
+
+    /// Extend an open selection to the pointer. `false` when no selection is
+    /// open, so a drag that began somewhere else (the tab strip, the gear) keeps
+    /// its pre-existing hover behaviour.
+    pub fn extend_grid_selection(&self, point: NSPoint) -> bool {
+        let ivars = self.ivars();
+        if !ivars.selecting.get() {
+            return false;
+        }
+        let Some(geometry) = self.grid_geometry() else {
+            return true;
+        };
+        let selected = ivars.selected.get();
+        let mut sessions = take_sessions(ivars);
+        if let Some(session) = selected.and_then(|i| sessions.get_mut(i)) {
+            // A DRAG clamps: pulling the pointer into the header band or past
+            // the chin still selects to that edge, and outside the grid's
+            // columns selects to the first/last column.
+            if let Some((row, column)) =
+                grid_cell_at(point.x, point.y, &geometry, ivars.canvas.get(), true)
+            {
+                session.update_selection(row, column);
+            }
+        }
+        put_sessions(ivars, sessions);
+        self.mark_dirty();
+        true
+    }
+
+    /// Finish a drag: square the selection to whole cells so the cell under the
+    /// release point is included. An empty drag stays empty — that is what makes
+    /// a plain click select nothing and lets Cmd+C pass through untouched.
+    pub fn finish_grid_selection(&self) {
+        let ivars = self.ivars();
+        if !ivars.selecting.get() {
+            return;
+        }
+        ivars.selecting.set(false);
+        let selected = ivars.selected.get();
+        let mut sessions = take_sessions(ivars);
+        if let Some(session) = selected.and_then(|i| sessions.get_mut(i)) {
+            session.finish_selection();
+        }
+        put_sessions(ivars, sessions);
+        self.mark_dirty();
+    }
+
+    /// Copy the selected text to the general pasteboard. Returns whether a
+    /// selection actually produced clipboard content, so the Cmd+C route can
+    /// leave the keystroke unconsumed when nothing is selected (the panel is not
+    /// a text view, and a fabricated whole-screen copy would be worse than
+    /// passing the chord through).
+    ///
+    /// The text comes from alacritty's `Term::selection_to_string`, i.e. from the
+    /// terminal grid, NOT from rendered pixels or the snapshot: wrapped lines
+    /// join, wide-char spacers are skipped, and trailing blanks of an
+    /// unwrapped line are trimmed.
+    pub fn copy_selection_to_pasteboard(&self) -> bool {
+        let ivars = self.ivars();
+        let sessions = take_sessions(ivars);
+        let text = ivars
+            .selected
+            .get()
+            .and_then(|i| sessions.get(i))
+            .and_then(Session::copy_selection);
+        put_sessions(ivars, sessions);
+        let Some(text) = text else {
+            return false;
+        };
+        // An empty selection string must not clear the user's clipboard: report
+        // "nothing copied" so the chord stays available to the app behind the
+        // panel instead of replacing real clipboard content with "".
+        if text.is_empty() {
+            return false;
+        }
+        let pasteboard = NSPasteboard::generalPasteboard();
+        pasteboard.clearContents();
+        pasteboard.setString_forType(&NSString::from_str(&text), unsafe {
+            NSPasteboardTypeString
+        })
+    }
+
+    /// True when the selected session holds a non-empty selection. Cmd+C may
+    /// only consume the chord when it can actually copy something.
+    pub fn has_text_selection(&self) -> bool {
+        let ivars = self.ivars();
+        let sessions = take_sessions(ivars);
+        let present = ivars
+            .selected
+            .get()
+            .and_then(|i| sessions.get(i))
+            .is_some_and(Session::has_selection);
+        put_sessions(ivars, sessions);
+        present
     }
 
     /// Re-pin the panel to the notch display's top-centre. A display change
@@ -1942,30 +2628,66 @@ impl NotchView {
                     true,
                 );
                 ivars.canvas.set(canvas);
-                // The stored open width may now exceed the canvas. Nothing is
-                // re-persisted for a geometry change: the preference stays raw
-                // and every consumer clamps through `effective_open_width`, so
-                // re-target the width spring at the effective value here and
-                // schedule an immediate grid reflow when the panel is open. A
-                // display change can otherwise leave the PTY grid at its old
-                // column count until another settings/open transition.
-                let width = self.current_settings().effective_open_width(canvas);
+                // The display HEIGHT must be refreshed here too. This is the
+                // other path that moves the panel between displays (a plug/
+                // unplug or resolution change), and a stale `screen_height` is
+                // what let a height stored on a tall display keep aiming the
+                // spring — and the PTY row count — past a shorter screen.
+                ivars.screen_height.set(frame.size.height);
+                // Recompute both scales ABSOLUTELY from the live geometry.
+                // `reposition` used to change the canvas without touching the
+                // scales, so the per-change product in `move_to_mouse_display`
+                // compounded on every toggle: A -> B -> A left the open geometry
+                // scaled twice instead of back to 1.
+                self.refresh_display_scales();
+                // The stored open width/height may now exceed this display.
+                // Nothing is re-persisted for a geometry change: the preference
+                // stays raw and every consumer clamps through
+                // `effective_open_width` / `effective_open_height`, so re-target
+                // BOTH springs at the effective values here and schedule an
+                // immediate grid reflow when the panel is open. A display change
+                // can otherwise leave the PTY grid at its old column AND row
+                // count until another settings/open transition.
+                let settings = self.display_settings();
+                let width = settings.effective_open_width(canvas);
+                let height = settings.effective_open_height(ivars.screen_height.get());
                 let open = self.is_open();
                 ivars
                     .width_spring
                     .retarget(displayed(width, ivars.notch.get().0, canvas));
                 if open {
+                    // Only an OPEN panel re-aims the height: a collapse passes
+                    // through frames whose target is the closed pill, and a
+                    // retarget here would resurrect the terminal mid-collapse
+                    // (lesson 36, same trap as the spawn gate in `draw`).
+                    ivars.spring.retarget(displayed(
+                        height,
+                        ivars.notch.get().1,
+                        height_bound(ivars.screen_height.get()),
+                    ));
                     ivars
                         .settings
                         .borrow_mut()
                         .require_resize(CFAbsoluteTimeGetCurrent());
                 }
-                if width < self.current_settings().open_width {
+                if width < settings.open_width {
                     let message = format!(
                         "Open width is limited to {width:.0}pt on this display; your saved preference is kept"
                     );
                     // Screen-parameter notifications can fire repeatedly for one
                     // resize, so the note is recorded once, not per frame.
+                    if !self.settings_status().contains(&message) {
+                        self.record_status(message);
+                    }
+                }
+                // The same report for the other axis: an open height stored on a
+                // tall display is silently clamped here, and without a note the
+                // user sees a shorter terminal with no explanation. The
+                // preference is still not rewritten.
+                if height < settings.open_height {
+                    let message = format!(
+                        "Open height is limited to {height:.0}pt on this display; your saved preference is kept"
+                    );
                     if !self.settings_status().contains(&message) {
                         self.record_status(message);
                     }
@@ -1989,10 +2711,12 @@ impl NotchView {
         }
     }
 
-    /// Open the panel (idempotent: already-open stays open) at the settings
-    /// open height.
+    /// Open the panel (idempotent: already-open stays open) at the EFFECTIVE
+    /// open height for the current display. The closed-pill CLICK opens through
+    /// here, and the global hotkey opens through `toggle`; both must apply the
+    /// same clamp, so neither can aim the spring at an off-display height.
     pub fn expand(&self) {
-        self.set_target(self.current_settings().open_height);
+        self.set_target(self.open_height_target());
     }
 
     /// Collapse the panel and reset the scroll position so reopening shows
@@ -2001,49 +2725,113 @@ impl NotchView {
     /// closes with its own ✕, and a closed pill has no room for it anyway.
     pub fn collapse(&self) {
         let ivars = self.ivars();
-        ivars.scroll.set(0);
+        // A press that opened a selection ALSO arrives here as an outside click
+        // when the pointer sits in the transparent margin beside the terminal —
+        // the global monitor cannot see the grid mapping. While a drag owns the
+        // pointer, dismissal belongs to the gesture, not to that fallback path.
+        if ivars.selecting.get() {
+            return;
+        }
         ivars.scroll_pts.set(0.0);
+        // A collapsed panel has no grid to select in, and resetting the viewport
+        // to the live bottom moves every grid-point selection out from under the
+        // rows it was drawn on — so the selection goes with the scroll reset.
+        ivars.selecting.set(false);
         let sessions = take_sessions(ivars);
         for session in &sessions {
             session.scroll_display(0);
         }
         put_sessions(ivars, sessions);
+        self.clear_text_selection();
         self.set_target(CLOSED_HEIGHT);
     }
 
-    /// Scroll the selected session's history by wheel points accumulated
-    /// across events (a single event's `deltaY` is rarely a whole line).
-    /// Apple's `deltaY` is positive for a DOWNWARD scroll gesture, which
-    /// reveals content BELOW the viewport (newer), so the line delta is
-    /// negated against alacritty's `Scroll::Delta(+n)` = show older.
+    /// Fallback wheel path, gated on the pointer position. The global
+    /// ScrollWheel monitor in main.rs calls this for gestures AppKit delivered
+    /// to ANOTHER target — a gesture that passes through the panel's opaque
+    /// silhouette, or one the window server hands to the app underneath.
+    /// `NSEvent::mouseLocation()` is the absolute pointer point, so convert it to
+    /// panel-local coordinates and only act when the pointer is actually over the
+    /// silhouette: a wheel gesture over some other app must scroll THAT app, not
+    /// the notch.
     ///
-    /// The line metric comes from the cache when it is warm. A font-size or
-    /// family preview invalidates it (`font_invalidate`) and defers the grid
-    /// resize to a settings deadline, so a wheel event can land in the window
-    /// where nothing has repainted yet; `ensure_font` is then the same call
-    /// `draw` makes, so it rebuilds the face and metric from the CURRENT
-    /// settings. That restores a usable metric without panicking and keeps the
-    /// preview semantics intact — the next draw still resolves the selected font.
-    pub fn scroll_wheel(&self, delta_y: CGFloat) {
+    /// The view's own `scrollWheel:` override is the primary path and shares
+    /// `scroll_viewport`, `scrollable` and `apply_scroll_lines` with this one, so
+    /// the two entry points cannot disagree about delta kind, sign, clamping, or
+    /// the user's scroll-direction preference. `device_inverted` is the event's
+    /// `isDirectionInvertedFromDevice()`, passed straight through from the monitor
+    /// in `main.rs`; it is consumed once, inside `scroll_viewport`.
+    pub fn scroll_wheel_at_screen_point(
+        &self,
+        screen: &NSPoint,
+        precise: bool,
+        device_inverted: bool,
+        delta_y: CGFloat,
+    ) {
         let ivars = self.ivars();
-        if ivars.height.get() <= CLOSED_HEIGHT + TAB_INSET + TAB_HEIGHT {
+        let Some(panel) = self.as_super().window() else {
+            return;
+        };
+        let frame = panel.frame();
+        if !in_silhouette(
+            screen.x - frame.origin.x,
+            screen.y - frame.origin.y,
+            ivars.height.get(),
+            ivars.width.get(),
+            ivars.canvas.get(),
+        ) {
             return;
         }
-        let cell = ivars.cell.get().unwrap_or_else(|| {
-            let (_, cell) = ensure_font(ivars, &self.current_settings());
-            cell
-        });
-        ivars.scroll_pts.set(ivars.scroll_pts.get() - delta_y);
-        let (lines, carry) = scroll_lines(cell.1, ivars.scroll_pts.get());
+        self.scroll_wheel(precise, device_inverted, delta_y);
+    }
+
+    /// Apply a wheel gesture to the selected session, re-deriving the row metric
+    /// when the cached one is gone. Shared by BOTH entry points: the view's own
+    /// `scrollWheel:` override uses it too, so neither can disagree about delta
+    /// kind, sign, clamping, or the scroll-direction flag.
+    ///
+    /// The cache may be empty here (a font-size preview drops both cells and
+    /// defers the resize), so this re-derives the metric through `ensure_font` —
+    /// the same call `draw` makes — rather than unwrapping it. A legacy wheel
+    /// needs no metric at all, so it never takes that branch.
+    pub fn scroll_wheel(&self, precise: bool, device_inverted: bool, delta_y: CGFloat) {
+        let ivars = self.ivars();
+        if !scrollable(ivars.height.get()) {
+            return;
+        }
+        let cell_height = match ivars.cell.get() {
+            Some((_, height)) => Some(height),
+            None => {
+                let (_, cell) = ensure_font(ivars, &self.current_settings());
+                Some(cell.1)
+            }
+        };
+        let (lines, carry) = scroll_viewport(
+            precise,
+            device_inverted,
+            delta_y,
+            cell_height,
+            ivars.scroll_pts.get(),
+        );
         ivars.scroll_pts.set(carry);
-        if lines == 0 {
-            return;
+        if lines != 0 {
+            self.apply_scroll_lines(lines);
         }
-        ivars.scroll.set(ivars.scroll.get() + lines);
+    }
+
+    /// The single place a wheel gesture reaches the grid: move the SELECTED
+    /// session's `display_offset` by `lines` (> 0 shows older content) and repaint.
+    ///
+    /// There is deliberately no parallel `scroll` counter: `display_offset` IS the
+    /// grid's own clamped state (alacritty clamps to history_size()), and a second
+    /// total drifts the moment new output, a resize, or a scrollback edit moves
+    /// that offset underneath it. The only thing worth accumulating across events
+    /// is the sub-line point carry, and that lives in `scroll_pts`.
+    fn apply_scroll_lines(&self, lines: i32) {
+        let ivars = self.ivars();
         let sessions = take_sessions(ivars);
-        match ivars.selected.get().and_then(|i| sessions.get(i)) {
-            Some(session) => session.scroll_display(lines),
-            _ => {}
+        if let Some(session) = ivars.selected.get().and_then(|i| sessions.get(i)) {
+            session.scroll_display(lines);
         }
         put_sessions(ivars, sessions);
         self.mark_dirty();
@@ -2051,44 +2839,850 @@ impl NotchView {
 }
 
 #[cfg(test)]
+mod selection_tests {
+    use super::{
+        GRID_PAD, GRID_TOP_PAD, GridGeometry, PANEL_HEIGHT, grid_cell_at, grid_column_at,
+        grid_column_at_clamped, grid_row_at, grid_row_at_clamped, used_columns,
+    };
+    use crate::render::{deepest_visible_row, row_rect};
+    use objc2_core_foundation::CGFloat;
+
+    /// A row metric close to the shipped one (a 14pt monospace) without touching
+    /// CoreText, so the mapping tests are pure and deterministic. Declared INSIDE
+    /// the test module: at module scope these would be dead code in the shipped
+    /// build (`cargo build` warns on them).
+    const TEST_CELL: (CGFloat, CGFloat) = (8.0, 16.0);
+    /// A notch-height header and an open panel, i.e. the geometry the grid is drawn
+    /// at in the real app.
+    const TEST_HEADER: CGFloat = 33.0;
+    const TEST_HEIGHT: CGFloat = 420.0;
+
+    /// The grid's painted band at the test geometry: the top of row 0 down to the
+    /// chin, which is what the row mapping has to reproduce.
+    fn grid_top() -> f64 {
+        PANEL_HEIGHT - GRID_TOP_PAD - TEST_HEADER
+    }
+
+    #[test]
+    fn row_mapping_is_the_exact_inverse_of_row_rect() {
+        // Every pixel of every visible row maps to that row, and the boundaries
+        // belong to the row ABOVE (row_rect's rect is `[bottom, bottom + cell]`,
+        // so `top` is exclusive). A one-off here selects the wrong line.
+        let cell_h = TEST_CELL.1;
+        for row in 0..30usize {
+            let (bottom, height) = match row_rect(row, cell_h, TEST_HEIGHT, TEST_HEADER) {
+                Some(rect) => rect,
+                None => break,
+            };
+            assert_eq!(
+                grid_row_at(bottom, cell_h, TEST_HEIGHT, TEST_HEADER),
+                Some(row)
+            );
+            assert_eq!(
+                grid_row_at(bottom + height / 2.0, cell_h, TEST_HEIGHT, TEST_HEADER),
+                Some(row)
+            );
+            assert_eq!(
+                grid_row_at(bottom + height - 0.001, cell_h, TEST_HEIGHT, TEST_HEADER),
+                Some(row)
+            );
+            // y-up: rows DESCEND with the index, so `bottom + height` is this row's
+            // TOP edge — which is the row ABOVE's bottom edge. The mapping's
+            // interval is bottom-inclusive / top-exclusive, so a boundary pixel
+            // belongs to exactly ONE row (here the row above) and never to two.
+            let above = if row == 0 {
+                None
+            } else {
+                row_rect(row - 1, cell_h, TEST_HEIGHT, TEST_HEADER).map(|_| row - 1)
+            };
+            assert_eq!(
+                grid_row_at(bottom + height, cell_h, TEST_HEIGHT, TEST_HEADER),
+                above
+            );
+            // One point BELOW the bottom edge belongs to the row BELOW, which is
+            // the exact inverse of `row_rect` for every visible row.
+            assert_eq!(
+                grid_row_at(bottom - 0.001, cell_h, TEST_HEIGHT, TEST_HEADER),
+                row_rect(row + 1, cell_h, TEST_HEIGHT, TEST_HEADER).map(|_| row + 1)
+            );
+        }
+
+        // The header band and the area above row 0 are NOT the grid — that is how
+        // a click on the gear stays a gear click.
+        assert_eq!(
+            grid_row_at(
+                PANEL_HEIGHT - TEST_HEADER / 2.0,
+                cell_h,
+                TEST_HEIGHT,
+                TEST_HEADER
+            ),
+            None
+        );
+        assert_eq!(
+            grid_row_at(grid_top() + 0.5, cell_h, TEST_HEIGHT, TEST_HEADER),
+            None
+        );
+        // Below the chin (the tab strip and the transparent margin) is not the grid.
+        assert_eq!(
+            grid_row_at(
+                PANEL_HEIGHT - TEST_HEIGHT + 1.0,
+                cell_h,
+                TEST_HEIGHT,
+                TEST_HEADER
+            ),
+            None
+        );
+        assert_eq!(grid_row_at(0.0, cell_h, TEST_HEIGHT, TEST_HEADER), None);
+
+        // A degenerate metric yields no row rather than a division by zero.
+        assert_eq!(grid_row_at(400.0, 0.0, TEST_HEIGHT, TEST_HEADER), None);
+        assert_eq!(
+            grid_row_at(f64::NAN, cell_h, TEST_HEIGHT, TEST_HEADER),
+            None
+        );
+    }
+
+    #[test]
+    fn drag_clamps_to_the_grid_edges_and_never_invents_a_row() {
+        let cell_h = TEST_CELL.1;
+        // Into the header band: clamps to the FIRST visible row (select to the top).
+        assert_eq!(
+            grid_row_at_clamped(
+                PANEL_HEIGHT - TEST_HEADER / 2.0,
+                cell_h,
+                TEST_HEIGHT,
+                TEST_HEADER
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            grid_row_at_clamped(PANEL_HEIGHT, cell_h, TEST_HEIGHT, TEST_HEADER),
+            Some(0)
+        );
+        // Below the chin: clamps to the DEEPEST visible row (select to the bottom).
+        // Pinned against the production helper rather than a copy of its loop.
+        let deepest = deepest_visible_row(cell_h, TEST_HEIGHT, TEST_HEADER).expect("open panel");
+        assert_eq!(
+            grid_row_at_clamped(0.0, cell_h, TEST_HEIGHT, TEST_HEADER),
+            Some(deepest)
+        );
+        assert!(deepest > 0);
+        // A degenerate metric must yield `None`, not a non-terminating walk of
+        // `row_rect` (which returns the same bottom for every row when the cell
+        // height is zero).
+        assert_eq!(deepest_visible_row(0.0, TEST_HEIGHT, TEST_HEADER), None);
+        assert_eq!(
+            deepest_visible_row(f64::NAN, TEST_HEIGHT, TEST_HEADER),
+            None
+        );
+        assert_eq!(deepest_visible_row(cell_h, TEST_HEADER, TEST_HEADER), None);
+        // A panel too short to show the grid at all yields nothing, so a drag on a
+        // closed or collapsing panel cannot author a selection.
+        assert_eq!(
+            grid_row_at_clamped(PANEL_HEIGHT, cell_h, 33.0, TEST_HEADER),
+            None
+        );
+        assert_eq!(
+            grid_row_at_clamped(400.0, 0.0, TEST_HEIGHT, TEST_HEADER),
+            None
+        );
+        // A point INSIDE the grid is unaffected by the clamp.
+        assert_eq!(
+            grid_row_at_clamped(grid_top() - 24.0, cell_h, TEST_HEIGHT, TEST_HEADER),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn column_mapping_matches_the_painted_grid_and_clamps_on_drags() {
+        let canvas = 1920.0;
+        let width = 640.0;
+        let columns = 78usize;
+        let x0 = (canvas - width) / 2.0 + GRID_PAD;
+        let cell_w = TEST_CELL.0;
+
+        assert_eq!(grid_column_at(x0, x0, cell_w, columns), Some(0));
+        assert_eq!(
+            grid_column_at(x0 + cell_w / 2.0, x0, cell_w, columns),
+            Some(0)
+        );
+        assert_eq!(grid_column_at(x0 + cell_w, x0, cell_w, columns), Some(1));
+        assert_eq!(
+            grid_column_at(x0 + 10.0 * cell_w, x0, cell_w, columns),
+            Some(10)
+        );
+        // Outside the painted columns: not a cell (a press there routes to the
+        // click hit-test instead of opening a selection).
+        assert_eq!(grid_column_at(x0 - 1.0, x0, cell_w, columns), None);
+        assert_eq!(
+            grid_column_at(x0 + columns as CGFloat * cell_w, x0, cell_w, columns),
+            None
+        );
+        assert_eq!(grid_column_at(f64::NAN, x0, cell_w, columns), None);
+        assert_eq!(grid_column_at(x0, x0, 0.0, columns), None);
+        assert_eq!(grid_column_at(x0, x0, cell_w, 0), None);
+
+        // Drag clamps instead of rejecting.
+        assert_eq!(
+            grid_column_at_clamped(x0 - 500.0, x0, cell_w, columns),
+            Some(0)
+        );
+        assert_eq!(
+            grid_column_at_clamped(x0 + 4000.0, x0, cell_w, columns),
+            Some(columns - 1)
+        );
+        assert_eq!(
+            grid_column_at_clamped(f64::NAN, x0, cell_w, columns),
+            Some(0)
+        );
+        assert_eq!(grid_column_at_clamped(x0, x0, 0.0, columns), None);
+    }
+
+    #[test]
+    fn hit_test_column_ceiling_is_the_renderers_own() {
+        // The renderer paints `min(cols, floor(usable / cell_width))` columns; the
+        // click path must use the identical expression, or a click on a column
+        // that was never painted could address a real grid cell the user never
+        // saw. Mid-animation the live silhouette is narrower than the session's
+        // baked column count, which is exactly when this matters.
+        assert_eq!(used_columns(624.0, 8.0, 78), 78);
+        assert_eq!(used_columns(200.0, 8.0, 78), 25);
+        assert_eq!(used_columns(8.0 * 78.0, 8.0, 78), 78);
+        // A missing metric keeps the session's column count (as `draw_grid` does).
+        assert_eq!(used_columns(624.0, 0.0, 78), 78);
+        assert_eq!(used_columns(624.0, 8.0, 0), 0);
+    }
+
+    /// The geometry `draw` paints with on a 1920pt canvas at the default open
+    /// width: the same `(canvas - w)/2 + GRID_PAD` left edge and the same live
+    /// silhouette width the renderer receives.
+    fn open_geometry(rows: usize, columns: usize) -> GridGeometry {
+        GridGeometry {
+            height: TEST_HEIGHT,
+            width: 640.0,
+            cell: TEST_CELL,
+            header: TEST_HEADER,
+            rows,
+            columns,
+        }
+    }
+
+    #[test]
+    fn cell_hit_test_matches_the_painted_grid_and_its_own_targets() {
+        let canvas = 1920.0;
+        let geometry = open_geometry(20, 78);
+        let x0 = (canvas - geometry.width) / 2.0 + GRID_PAD;
+        let center = canvas / 2.0;
+        // Targets derived from the geometry's OWN row metric and column width, so
+        // a target row cannot drift from `TEST_CELL` the way a literal can. Rows
+        // descend with the index: row `r` spans `[T - (r+1)*cell, T - r*cell]`.
+        let cell_h = TEST_CELL.1;
+        let grid_top = PANEL_HEIGHT - GRID_TOP_PAD - TEST_HEADER;
+        let row_bottom = |row: usize| grid_top - (row as CGFloat + 1.0) * cell_h;
+        let target =
+            |x: CGFloat, row: usize| Some((row, ((x - x0) / TEST_CELL.0).floor() as usize));
+
+        // Row 0 sits just under the header band, column 0 at the grid's left edge.
+        let top = grid_top;
+        assert_eq!(
+            grid_cell_at(x0 + 2.0, top - 2.0, &geometry, canvas, false),
+            Some((0, 0))
+        );
+        assert_eq!(
+            grid_cell_at(center, top - 100.0, &geometry, canvas, false),
+            Some((6, 39))
+        );
+        // The last session row is addressable, and the row BELOW it is not a cell
+        // for a press but IS the select-to-edge target for a drag.
+        assert_eq!(target(x0 + 300.0, 19), Some((19, 37)));
+        // The middle of row 20: below the session's last row, but still on screen.
+        let below_last = row_bottom(19) - cell_h / 2.0;
+        assert_eq!(
+            grid_cell_at(x0 + 300.0, below_last, &geometry, canvas, false),
+            None,
+            "a press below the session's grid must fall through to the click hit-test"
+        );
+        assert_eq!(
+            grid_cell_at(x0 + 300.0, below_last, &geometry, canvas, true),
+            Some((19, 37)),
+            "a drag past the last row selects it"
+        );
+
+        // The header band (gear) and the tab strip (below the chin) are never a
+        // cell, which is what keeps gear / `+` / tab / `×` clicks routed as before.
+        assert_eq!(
+            grid_cell_at(
+                center,
+                PANEL_HEIGHT - TEST_HEADER / 2.0,
+                &geometry,
+                canvas,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            grid_cell_at(
+                center,
+                PANEL_HEIGHT - geometry.height + 1.0,
+                &geometry,
+                canvas,
+                false
+            ),
+            None
+        );
+        // Beside the terminal inside the full-width canvas: no column, so the
+        // dismissal path keeps ownership of that click.
+        assert_eq!(
+            grid_cell_at(
+                (canvas - geometry.width) / 2.0 - 5.0,
+                top - 40.0,
+                &geometry,
+                canvas,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            grid_cell_at(
+                (canvas + geometry.width) / 2.0 + 5.0,
+                top - 40.0,
+                &geometry,
+                canvas,
+                false
+            ),
+            None
+        );
+
+        // Mid-open the silhouette is far narrower than the session's 78 columns:
+        // only the painted prefix is addressable, exactly as rendered.
+        let narrow = GridGeometry {
+            width: 212.0,
+            ..open_geometry(20, 78)
+        };
+        let narrow_x0 = (canvas - narrow.width) / 2.0 + GRID_PAD;
+        // `painted` is the COUNT of columns the renderer draws, so column `painted`
+        // is the first one never painted and the first x that must be rejected; one
+        // cell below that ceiling still lands on the last painted column.
+        let painted = used_columns(212.0 - 2.0 * GRID_PAD, TEST_CELL.0, 78);
+        assert_eq!(painted, 24);
+        assert_eq!(
+            grid_cell_at(
+                narrow_x0 + (painted - 1) as CGFloat * TEST_CELL.0,
+                top - 10.0,
+                &narrow,
+                canvas,
+                false
+            ),
+            Some((0, painted - 1)),
+            "the last painted column is addressable"
+        );
+        assert_eq!(
+            grid_cell_at(
+                narrow_x0 + painted as CGFloat * TEST_CELL.0,
+                top - 10.0,
+                &narrow,
+                canvas,
+                false
+            ),
+            None,
+            "a column the renderer never painted cannot be selected"
+        );
+        assert_eq!(
+            grid_cell_at(
+                narrow_x0 + painted as CGFloat * TEST_CELL.0,
+                top - 10.0,
+                &narrow,
+                canvas,
+                true
+            ),
+            Some((0, painted - 1)),
+            "a drag past the painted edge selects the last painted column"
+        );
+
+        // An empty session grid yields nothing rather than underflowing.
+        assert_eq!(
+            grid_cell_at(center, top - 10.0, &open_geometry(0, 78), canvas, true),
+            None
+        );
+    }
+}
+
+#[cfg(test)]
 mod core_tests {
     use super::*;
+    use crate::render::deepest_visible_row;
 
     #[test]
     fn grid_dimensions_use_shared_selected_metrics_and_canvas_bounds() {
         let s = Settings::default();
-        let (_, wide, _) = grid_dims((8.0, 16.0), 33.0, &s, 1920.0);
-        let (_, narrow, _) = grid_dims((8.0, 16.0), 33.0, &s, 480.0);
+        // A display taller than the panel canvas leaves the open height alone,
+        // so these expectations are the pre-existing ones.
+        let (_, wide, _) = grid_dims((8.0, 16.0), 33.0, &s, 1920.0, 1107.0);
+        let (_, narrow, _) = grid_dims((8.0, 16.0), 33.0, &s, 480.0, 1107.0);
         assert_eq!(wide, 78);
         assert_eq!(narrow, 58);
-        let (rows, columns, _) = grid_dims((16.0, 32.0), 33.0, &s, 1920.0);
+        let (rows, columns, _) = grid_dims((16.0, 32.0), 33.0, &s, 1920.0, 1107.0);
         assert_eq!(columns, 39);
         assert!(rows > 0);
         assert_eq!(cell_pixels((8.1, 16.2), 2.0), (17.0, 33.0));
     }
 
+    /// The default open height's row count at `cell_height`, as the renderer
+    /// would compute it: `open_height - header - GRID_TOP_PAD - TAB_HEIGHT`.
+    fn rows_for(open_height: CGFloat, cell_height: CGFloat) -> usize {
+        (((open_height - 33.0 - GRID_TOP_PAD - TAB_HEIGHT - 2.0 * TAB_INSET) / cell_height).floor()
+            as usize)
+            .max(1)
+    }
+
     #[test]
-    fn wheel_scroll_is_safe_when_a_preview_invalidated_the_cell_cache() {
-        // A font-size preview clears both cached cells and defers the resize, so
-        // the wheel path can run before any draw rebuilt metrics. It derives the
-        // metric from the resolved settings rather than unwrapping the cache,
-        // and the arithmetic below is that path with the cache absent.
+    fn open_rows_are_clamped_to_the_display_and_never_exceed_painted_rows() {
+        // The defect: `open_height` is validated against the compile-time canvas
+        // (PANEL_HEIGHT = 620), not the display it is drawn on. A preference
+        // stored on a tall display therefore produced PTY rows that could never
+        // be painted on a short one — the shell wrapped and scrolled inside an
+        // invisible band. Rows must be derived from the SAME clamped height the
+        // silhouette is painted at.
+        let tall = Settings {
+            open_height: 600.0,
+            ..Settings::default()
+        };
+        let cell = (8.0, 16.0);
+
+        // 600pt preference on a 300pt display: the height is clamped to 300.
+        assert_eq!(tall.effective_open_height(300.0), 300.0);
+        let (rows, _, _) = grid_dims(cell, 33.0, &tall, 1920.0, 300.0);
+        assert_eq!(rows, rows_for(300.0, cell.1));
+        assert!(
+            rows < rows_for(600.0, cell.1),
+            "a short display must not bake the tall preference's row count"
+        );
+
+        // The invariant that actually matters: the session's row count can never
+        // exceed the rows `row_rect` can fit inside the painted silhouette.
+        for display_height in [240.0, 300.0, 420.0, 620.0, 1107.0, 2880.0] {
+            let effective = tall.effective_open_height(display_height);
+            let (rows, _, _) = grid_dims(cell, 33.0, &tall, 1920.0, display_height);
+            let painted =
+                deepest_visible_row(cell.1, effective, 33.0).expect("a panel with visible rows");
+            assert!(
+                rows <= painted + 1,
+                "display {display_height}: {rows} PTY rows vs {painted}+1 painted rows \
+                 (effective height {effective})"
+            );
+        }
+
+        // A display at least as tall as the canvas leaves the preference alone.
+        assert_eq!(tall.effective_open_height(1107.0), 600.0);
+        assert_eq!(
+            grid_dims(cell, 33.0, &tall, 1920.0, 1107.0).0,
+            rows_for(600.0, cell.1)
+        );
+        assert_eq!(
+            grid_dims(cell, 33.0, &tall, 1920.0, 620.0).0,
+            rows_for(600.0, cell.1)
+        );
+
+        // Junk display heights degrade to the canvas bound, never to 0 rows or
+        // a NaN row count: the preference survives (it fits the canvas), only
+        // the display ceiling is replaced by the window canvas.
+        for junk in [f64::NAN, f64::INFINITY, 0.0, -500.0] {
+            let (rows, columns, _) = grid_dims(cell, 33.0, &tall, 1920.0, junk);
+            assert!(rows >= 1 && columns >= 1, "{junk}: {rows} x {columns}");
+            assert_eq!(
+                tall.effective_open_height(junk),
+                600.0,
+                "a degenerate display falls back to the canvas bound: {junk}"
+            );
+            assert_eq!(rows, rows_for(600.0, cell.1), "junk display {junk}");
+        }
+
+        // A panel whose band is shorter than one row still yields one row rather
+        // than underflowing to zero (Session::new with 0 rows is a broken grid).
+        let (rows, _, _) = grid_dims(cell, 33.0, &tall, 1920.0, CLOSED_HEIGHT);
+        assert_eq!(rows, 1);
+    }
+
+    #[test]
+    fn display_scales_survive_a_reposition_between_toggles() {
+        // The compounding defect: `move_to_mouse_display` MULTIPLIED a per-change
+        // ratio into the scale, while `reposition` (a plug/unplug or resolution
+        // change) moved the canvas and screen height WITHOUT touching the scale.
+        // So a display change that went A -> B behind the app's back left the
+        // accumulator describing nothing, and the next toggle back to A divided
+        // by that stale `old_canvas` — permanently shrinking or inflating the
+        // open silhouette even though the panel is back on the display whose
+        // preferences were stored. An absolute `live / base` answers the question
+        // once, whatever happened in between.
+        let base_canvas = 1710.0;
+        let base_height = 1107.0;
+
+        // A -> B by a resolution/plug change: `reposition` moved the canvas and
+        // the screen height but never the scale, so the accumulator still
+        // described display A while the panel sat on display B.
+        let mut canvas = 2560.0;
+        let mut screen_height = 2880.0;
+        let mut width_scale = 1.0f64;
+        let mut height_scale = 1.0f64;
+        assert!(
+            canvas != base_canvas,
+            "the panel moved to a different display without the scale moving"
+        );
+
+        // B -> A by a toggle with the pointer on the notch display. The OLD rule
+        // divided by the canvas the panel currently has (B's), so a round trip
+        // through B left the scale permanently wrong even though the panel is
+        // back on the display whose preferences were stored.
+        let stale_canvas = canvas;
+        let stale_height = screen_height;
+        canvas = base_canvas;
+        screen_height = base_height;
+        let compounded_width = width_scale * canvas / stale_canvas;
+        let compounded_height = height_scale * screen_height / stale_height;
+        assert!(
+            (compounded_width - 1.0).abs() > 0.1 && (compounded_height - 1.0).abs() > 0.1,
+            "the old rule left the geometry off-display: {compounded_width}, {compounded_height}"
+        );
+        // And it shrank the terminal, not just mislabelled it: 420pt of
+        // preference became ~280pt of silhouette on the display it was stored on.
+        let settings = Settings {
+            open_height: 420.0,
+            ..Settings::default()
+        };
+        assert!(
+            settings.open_height * compounded_height < 300.0,
+            "the compounded height scale ate a third of the terminal: {}",
+            settings.open_height * compounded_height
+        );
+
+        // The rule now in `refresh_display_scales`: recompute from the base.
+        assert_eq!(
+            display_scale(canvas, base_canvas),
+            1.0,
+            "back on the base display means no scaling"
+        );
+        assert_eq!(display_scale(screen_height, base_height), 1.0);
+
+        // And a genuine move to the other display scales once, not twice.
+        let once = display_scale(2560.0, base_canvas);
+        assert_eq!(display_scale(2560.0, base_canvas), once);
+        assert_eq!(display_scale(2880.0, base_height), 2880.0 / 1107.0);
+        // A height scaled for a SHORTER display still lands inside it, and a
+        // scale that inflates the preference past the display is clamped — that
+        // is the ceiling `open_height_target` applies on every open path.
+        let settings = Settings {
+            open_height: 420.0,
+            ..Settings::default()
+        };
+        let shrunk = settings.open_height * display_scale(480.0, base_height);
+        assert!(shrunk < 480.0, "a short display scales the preference down");
+        assert_eq!(
+            settings.effective_open_height(480.0),
+            420.0,
+            "the raw preference already fits a 480pt display"
+        );
+        assert_eq!(
+            Settings {
+                open_height: shrunk,
+                ..Settings::default()
+            }
+            .effective_open_height(480.0),
+            shrunk,
+            "a scaled-down preference stays inside the display"
+        );
+        let inflated = settings.open_height * display_scale(2880.0, base_height);
+        assert!(inflated > 620.0, "a tall display scales the preference up");
+        assert_eq!(
+            Settings {
+                open_height: inflated,
+                ..Settings::default()
+            }
+            .effective_open_height(480.0),
+            480.0,
+            "an inflated preference is clamped to the display it is actually on"
+        );
+        // The canvas is still the outer bound: no display makes the silhouette
+        // taller than the window it is drawn in.
+        assert_eq!(
+            Settings {
+                open_height: inflated,
+                ..Settings::default()
+            }
+            .effective_open_height(2880.0),
+            PANEL_HEIGHT,
+            "the panel canvas caps the open height"
+        );
+    }
+
+    /// The pure metric the wheel path would derive for the default settings, i.e.
+    /// what a warm cache holds. A font-size preview clears the cache instead.
+    fn default_cell_height() -> f64 {
         let settings = Settings::default();
         let resolved = resolve_monospace(&settings.font_family, settings.font_size)
             .unwrap_or_else(|_| resolve_monospace("Menlo", settings.font_size).unwrap());
         assert!(resolved.cell.1.is_finite() && resolved.cell.1 > 0.0);
+        resolved.cell.1
+    }
 
-        let h = resolved.cell.1;
-        let (lines, carry) = scroll_lines(h, h * 2.5);
-        assert_eq!(lines, 2);
-        assert!((carry - h * 0.5).abs() < 1e-9);
+    #[test]
+    fn wheel_scroll_is_safe_when_a_preview_invalidated_the_cell_cache() {
+        // A font-size preview clears both cached cells and defers the resize, so a
+        // wheel event can run before any draw rebuilt metrics. A PRECISE event has
+        // no metric to divide by, so it accumulates instead of moving or panicking;
+        // the points survive for the next event, and `scroll_wheel` re-derives the
+        // metric through `ensure_font` rather than unwrapping the cache.
+        let h = default_cell_height();
+        assert_eq!(scroll_viewport(true, false, -h * 2.5, None, h * 0.5).0, 0);
+        assert!((scroll_viewport(true, false, -h * 2.5, None, h * 0.5).1 - h * 3.0).abs() < 1e-9);
 
-        // The invalidated-cache shape: no usable metric means no motion, and the
-        // accumulated points survive for the next event instead of panicking.
-        assert_eq!(scroll_lines(0.0, 40.0), (0, 40.0));
-        assert_eq!(scroll_lines(f64::NAN, 40.0), (0, 40.0));
-        assert_eq!(scroll_lines(h, 0.0), (0, 0.0));
+        // Degenerate metrics are the same shape: no motion, and the gesture is
+        // still added to the accumulator rather than dropped.
+        assert_eq!(
+            scroll_viewport(true, false, -40.0, Some(0.0), 10.0),
+            (0, 50.0)
+        );
+        assert_eq!(
+            scroll_viewport(true, false, -40.0, Some(f64::NAN), 10.0),
+            (0, 50.0)
+        );
+        assert_eq!(scroll_viewport(true, false, -40.0, None, 10.0), (0, 50.0));
+        assert_eq!(scroll_viewport(true, false, 0.0, Some(h), 15.0), (0, 15.0));
+
         // Sub-line accumulation defers until a whole line exists.
-        assert_eq!(scroll_lines(20.0, 15.0), (0, 15.0));
+        assert_eq!(
+            scroll_viewport(true, false, -15.0, Some(20.0), 0.0),
+            (0, 15.0)
+        );
+
+        // The carry is bounded: a metric can stay absent across an entire preview
+        // deadline, and an unbounded accumulator would then jump the viewport to
+        // the top of the history the moment the metric comes back.
+        assert_eq!(
+            scroll_viewport(true, false, -4_000.0, None, 0.0),
+            (0, SCROLL_CARRY_MAX_POINTS)
+        );
+        assert_eq!(
+            scroll_viewport(true, false, 4_000.0, None, 0.0),
+            (0, -SCROLL_CARRY_MAX_POINTS)
+        );
+
+        // A LEGACY wheel needs no metric at all, so it keeps scrolling through
+        // exactly that window (see the next test).
+        assert_eq!(scroll_viewport(false, false, -1.0, None, 7.0), (1, 0.0));
+    }
+
+    #[test]
+    fn legacy_mouse_wheel_counts_lines_never_points() {
+        // The regression this guards: treating a legacy delta as POINTS divides it
+        // by the ~16pt row height, so `trunc(3 / 16) == 0` and an ordinary mouse
+        // wheel appears to do nothing. A legacy `scrollingDeltaY` is already a row
+        // count (AppKit: "when hasPreciseScrollingDeltas returns NO, multiply by
+        // line or row height"), so one notch moves one line whatever the metric is.
+        let h = default_cell_height();
+        assert_eq!(scroll_viewport(false, false, 3.0, Some(h), 0.0).0, -3);
+        assert_eq!(scroll_viewport(false, false, -3.0, Some(h), 0.0).0, 3);
+        assert_eq!(scroll_viewport(false, false, 1.0, Some(h), 0.0).0, -1);
+        // Independent of the cell metric, including a missing/invalid one.
+        for cell in [
+            Some(h),
+            Some(4.0),
+            Some(64.0),
+            Some(0.0),
+            Some(f64::NAN),
+            None,
+        ] {
+            assert_eq!(scroll_viewport(false, false, -2.0, cell, 0.0).0, 2);
+        }
+        // A fractional legacy delta (some mice report one) rounds to a whole line
+        // and never leaves a fractional carry behind.
+        assert_eq!(scroll_viewport(false, false, -1.5, Some(h), 9.0), (2, 0.0));
+        assert_eq!(scroll_viewport(false, false, 0.4, Some(h), 9.0), (0, 0.0));
+    }
+
+    #[test]
+    fn wheel_sign_shows_older_for_an_upward_gesture() {
+        // Measured against a real NSScrollView: a POSITIVE delta scrolls the
+        // viewport AWAY from the page top (newer content), and alacritty's
+        // `Scroll::Delta(+n)` raises `display_offset` to show OLDER content — so
+        // the mapping must negate. Getting this backwards makes the wheel run
+        // inverted, which reads as "scrolling the wrong way".
+        let h = default_cell_height();
+        // Wheel down / finger down = newer content = negative line delta.
+        assert_eq!(scroll_viewport(true, false, -0.0, Some(h), 0.0), (0, 0.0));
+        assert_eq!(scroll_viewport(true, false, h * 3.0, Some(h), 0.0).0, -3);
+        // Wheel up = older content = positive line delta.
+        assert_eq!(scroll_viewport(true, false, -h * 3.0, Some(h), 0.0).0, 3);
+        assert_eq!(scroll_viewport(false, false, 1.0, Some(h), 0.0).0, -1);
+        assert_eq!(scroll_viewport(false, false, -1.0, Some(h), 0.0).0, 1);
+    }
+
+    #[test]
+    fn scroll_direction_flag_never_double_inverts() {
+        // `NSEvent.h` says AppKit applies the user's "Scroll direction" preference
+        // by inverting `deltaX/Y` and `scrollingDeltaX/Y` INSIDE the event, and that
+        // `isDirectionInvertedFromDevice()` only REPORTS that it did. So the flag
+        // must be consumed without negating the delta: multiplying by -1 here would
+        // undo AppKit's inversion and scroll the notch against the system setting.
+        //
+        // Both flag values therefore map identically, for BOTH delta kinds, and the
+        // existing sign rule (positive delta = newer content = negative line count)
+        // is what actually reaches alacritty.
+        let h = default_cell_height();
+        for precise in [true, false] {
+            for delta in [-h * 3.0, -h, 0.0, h, h * 3.0] {
+                let inverted = scroll_viewport(precise, true, delta, Some(h), 0.0);
+                let plain = scroll_viewport(precise, false, delta, Some(h), 0.0);
+                assert_eq!(
+                    inverted, plain,
+                    "flag must not change the mapping (double inversion) for \
+                     precise={precise} delta={delta}"
+                );
+            }
+        }
+        // Explicit direction, so a future accidental negation fails loudly rather
+        // than silently flipping the wheel: a trackpad swipe toward older content
+        // (negative delta) still shows older content when inverted is reported.
+        assert_eq!(scroll_viewport(true, true, -h * 3.0, Some(h), 0.0).0, 3);
+        assert_eq!(scroll_viewport(true, true, h * 3.0, Some(h), 0.0).0, -3);
+        // And a legacy notch (negative row count = older) likewise.
+        assert_eq!(scroll_viewport(false, true, -3.0, Some(h), 0.0).0, 3);
+        assert_eq!(scroll_viewport(false, true, 3.0, Some(h), 0.0).0, -3);
+
+        // The normalization itself is the identity on the delta, including a
+        // non-finite one (which `scroll_viewport` then drops without poisoning the
+        // point carry), and it never touches the carry.
+        for inverted in [true, false] {
+            assert_eq!(scroll_direction_delta(inverted, 0.0), 0.0);
+            assert_eq!(scroll_direction_delta(inverted, -42.5), -42.5);
+            assert_eq!(scroll_direction_delta(inverted, 42.5), 42.5);
+            assert!(scroll_direction_delta(inverted, f64::NAN).is_nan());
+            assert_eq!(
+                scroll_viewport(true, inverted, f64::NAN, Some(h), 12.0),
+                (0, 12.0)
+            );
+        }
+        // Precise sub-line accumulation is unaffected by the flag too: the carry is
+        // the same remainder either way, so a trackpad glide cannot stall or jump
+        // when the preference changes mid-gesture.
+        assert_eq!(
+            scroll_viewport(true, true, -15.0, Some(20.0), 0.0),
+            scroll_viewport(true, false, -15.0, Some(20.0), 0.0)
+        );
+        assert_eq!(
+            scroll_viewport(true, true, -15.0, Some(20.0), 0.0),
+            (0, 15.0)
+        );
+    }
+
+    #[test]
+    fn wheel_fallback_only_fires_over_the_silhouette() {
+        // The global ScrollWheel monitor sees gestures AppKit delivered to
+        // ANOTHER app, so it must not scroll the notch when the pointer sits over
+        // that app. Gate on the same silhouette region the click path uses
+        // (panel-local, y-up, panel top at PANEL_HEIGHT).
+        let canvas = 1920.0;
+        let width = 640.0;
+        let h = 420.0;
+        let chin = PANEL_HEIGHT - h;
+        let (left, right) = ((canvas - width) / 2.0, (canvas + width) / 2.0);
+
+        // Over the terminal and over the tab strip: ours.
+        assert!(in_silhouette(
+            canvas / 2.0,
+            chin + h / 2.0,
+            h,
+            width,
+            canvas
+        ));
+        assert!(in_silhouette(left + 5.0, chin + 1.0, h, width, canvas));
+        assert!(in_silhouette(right - 5.0, PANEL_HEIGHT, h, width, canvas));
+
+        // Left/right of the terminal inside the full-width canvas: the gesture
+        // belongs to whatever is under the pointer, not the notch.
+        assert!(!in_silhouette(left - 1.0, chin + h / 2.0, h, width, canvas));
+        assert!(!in_silhouette(
+            right + 1.0,
+            chin + h / 2.0,
+            h,
+            width,
+            canvas
+        ));
+        // Below the chin (the panel is transparent there) and above the panel top.
+        assert!(!in_silhouette(canvas / 2.0, chin - 1.0, h, width, canvas));
+        assert!(!in_silhouette(
+            canvas / 2.0,
+            PANEL_HEIGHT + 1.0,
+            h,
+            width,
+            canvas
+        ));
+
+        // A closed pill only owns its own band: a gesture at full terminal
+        // height must not be consumed.
+        assert!(!in_silhouette(
+            canvas / 2.0,
+            chin + h / 2.0,
+            CLOSED_HEIGHT,
+            width,
+            canvas
+        ));
+        assert!(in_silhouette(
+            canvas / 2.0,
+            PANEL_HEIGHT,
+            CLOSED_HEIGHT,
+            width,
+            canvas
+        ));
+
+        // A wider terminal widens the region symmetrically — the same value the
+        // renderer draws with.
+        let wide = 1600.0;
+        assert!(in_silhouette(
+            (canvas - wide) / 2.0 + 1.0,
+            chin + 10.0,
+            h,
+            wide,
+            canvas
+        ));
+        assert!(!in_silhouette(
+            (canvas - wide) / 2.0 - 1.0,
+            chin + 10.0,
+            h,
+            wide,
+            canvas
+        ));
+    }
+
+    #[test]
+    fn precise_gestures_accumulate_across_events_without_losing_motion() {
+        // A trackpad delivers many sub-line events. Applying the quotient per
+        // event and dropping the remainder would stall the grid then jump it; the
+        // carry must make the total line count equal the gesture distance.
+        let h = default_cell_height();
+        let mut pts = 0.0;
+        let mut lines = 0;
+        // A gesture of exactly 10 rows' worth of points, in 7 sub-line steps,
+        // toward older content.
+        for _ in 0..7 {
+            let (applied, carry) = scroll_viewport(true, false, -(h * 10.0) / 7.0, Some(h), pts);
+            pts = carry;
+            lines += applied;
+        }
+        assert_eq!(lines, 10);
+        assert!(
+            pts.abs() < 1e-9,
+            "a whole-line gesture must leave no carry, got {pts}"
+        );
+
+        // A non-finite delta (a malformed event) is ignored rather than poisoning
+        // the accumulator.
+        assert_eq!(
+            scroll_viewport(true, false, f64::NAN, Some(h), 12.0),
+            (0, 12.0)
+        );
+        assert_eq!(
+            scroll_viewport(true, false, f64::INFINITY, Some(h), 12.0),
+            (0, 12.0)
+        );
     }
 }

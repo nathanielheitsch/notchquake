@@ -240,6 +240,31 @@ impl Settings {
         }
     }
 
+    /// The height the panel actually opens to: the persisted preference clamped
+    /// between the closed pill and the LIVE display height. The mirror of
+    /// `effective_open_width`, and the reason `screen_height` must be refreshed
+    /// by every geometry path — an open height validated against a stale or
+    /// compile-time canvas can exceed the display, and then the silhouette (and
+    /// the PTY row count derived from it) paints past the screen.
+    ///
+    /// The ceiling is `min(display_height, PANEL_HEIGHT)`: the panel canvas is
+    /// `PANEL_HEIGHT` tall, so no display can make the silhouette taller than
+    /// its own window. A degenerate display height falls back to `PANEL_HEIGHT`
+    /// (i.e. only the canvas bound applies) rather than collapsing to 0.
+    pub fn effective_open_height(&self, display_height: f64) -> CGFloat {
+        let ceiling = if display_height.is_finite() && display_height > 0.0 {
+            display_height.min(PANEL_HEIGHT)
+        } else {
+            PANEL_HEIGHT
+        };
+        let floor = CLOSED_HEIGHT.min(ceiling);
+        if self.open_height.is_finite() {
+            self.open_height.clamp(floor, ceiling.max(floor))
+        } else {
+            OPEN_HEIGHT.clamp(floor, ceiling.max(floor))
+        }
+    }
+
     /// The chord pair the runtime actually uses. `toggle_chord` and
     /// `new_tab_chord` are the persisted RAW values — load never rewrites them,
     /// so the user's intent survives and is re-persisted verbatim — while a

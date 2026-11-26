@@ -70,6 +70,7 @@ app, but only one of its tools reaches the panel:
 | `computer_use_bring_to_front` | ❌ NO | Refuses a non-activating panel. |
 | `computer_use_zoom` | ❌ NO | Requires a prior `get_window_state` snapshot, which can't target the panel. |
 | `computer_use_hotkey` / `computer_use_click` (scope=desktop) | ✅ works | Option+Space fires the Carbon hotkey (verified: toggles open/close); a click on the pill/tab fires `mouseDown:` or the global monitor (verified: opens + switches tabs). Note: synthetic clicks in the menu-bar strip (y<24pt) are intercepted by the menu bar and only reach the global-monitor fallback, not `mouseDown:` — real clicks hit the panel directly. |
+| scroll gestures | ❌ NOT injectable | There is no scroll tool, and posting a synthetic `kCGEventScrollWheel` (HID tap or `CGEventPostToPid`) delivered **0** events to a key window, a layer-27 panel, or the global monitor in a headless probe (`/tmp` ObjC harness, 2026-11-13). So the wheel path is verified by delta/measurement probes plus unit tests, and a real wheel or trackpad pass over the panel is the only end-to-end check. Do not conclude "scroll is broken" from an un-injectable gesture. |
 
 For **alpha/pixel measurement** of the panel's own pixels (transparency vs
 painted, silhouette taper), the complementary tool is the shell:
@@ -99,7 +100,7 @@ window capture for alpha, the desktop capture for the composited result.
 | Click tab → switch PTY | ✅ verified | `mouseDown:` on the open panel selects the tab under the cursor; synthetic click on the middle tab moved selection from tab 0 (sel 64–435) to tab 1 (sel 434–805) |
 | Option+Space global hotkey | ✅ verified | Carbon `RegisterEventHotKey` (no TCC grant); synthetic Option+Space toggles open then close |
 | Click closed pill → open | ✅ verified | synthetic click on the pill toggles open (via `mouseDown:` for real clicks / global monitor fallback) |
-| Scroll wheel → history | ✅ wired | ONE global `ScrollWheel` monitor → `scroll_wheel()`; alacritty `Scroll::Delta`, `BNT_SCROLLBACK` (default 10000). Wheel events proven to reach the handler (40× dy=-1 logged). Grid visibly moves only when the session has scrollback history — a fresh login shell has none, so `display_offset` clamps to 0. |
+| Scroll wheel → history | ✅ code-fixed, real-wheel pass owed | TWO paths share one mapping: `NotchView`'s `scrollWheel:` override (primary — AppKit routes scroll to the view under the cursor) and ONE global `ScrollWheel` monitor (fallback for gestures delivered elsewhere; macOS keeps only one global monitor per event type). Both call `scroll_viewport(precise, scrollingDeltaY, cell_height, pts)` then `apply_scroll_lines` → alacritty `Scroll::Delta`. Legacy wheel deltas are ROW counts (not divided by the cell height); precise deltas accumulate points; the negation for `Scroll::Delta(+n)` = older lives in that one function. `Session::snapshot` now reads `line - display_offset` (was `offset + line`, which painted below the viewport). Scrollback is `settings.scrollback_lines`. NOT driver-verifiable: synthetic scroll posting delivered 0 events to any window in a headless probe — see lesson 59 |
 | Click outside panel → collapse | ✅ built | `click_at_screen_point` collapses an open panel on an outside click; idempotent `expand`/`collapse` so both click paths land once. |
 | Header bar (notch height, open state) | ✅ verified | desktop capture: grid text starts at y≈50pt = notch 33 + GRID_TOP_PAD 22; the notch-height block above it is reserved. **Restyled 2026-10-12**: the header fill IS `settings.background` (seamless with the terminal), the hard LINE separator is gone, and `draw_header_shadow` fades a 32pt band of terminal-bg color over the top grid rows AFTER the grid (verified by pixel measurement: top row max lum 181/216 ≈ the gradient alpha at that depth, full brightness by 65pt). See lesson 46. |
 | Dynamic tabs: `+` spawns | ✅ verified | synthetic click on the `+` grew the strip from 3 to 4 tabs (labels reflowed, tab_w shrank). `sessions` is a live `Cell<Vec<Session>>`; `tab_strip(h,w,count)` is the single source of truth for renderer + hover + click. |
@@ -276,7 +277,8 @@ Vertical centering uses `CTFont::cap_height()`, not `ascent + descent`.
     (queue `None` = synchronous on the posting thread) and **hold the
     returned observer token in an ivar** — the center does not retain it, so
     dropping the token silently unregisters the block. The ScrollWheel
-    monitor now unconditionally forwards `scroll_wheel`.
+    monitor now unconditionally forwards `scroll_wheel(precise, scrollingDeltaY)`
+    (see lesson 59 — it is a FALLBACK path, not the only one).
     Verified end-to-end with `screenresolution set` + CoreGraphics mode
     restore: 2560→x=960, 1920→x=640, 2048→x=704, all PASS. Note the user's
     real mode (1920×1243) is a HiDPI mode `screenresolution` cannot set —
@@ -324,6 +326,11 @@ Vertical centering uses `CTFont::cap_height()`, not `ascent + descent`.
     123–126 (sent as ANSI `\x1b[A..D`, NOT the `\u{F700}+` NSFunctionKey
     chars `characters()` returns), ForwardDelete=117 (`\x1b[3~`).
     Verified end-to-end: typing `wcf7` now produces `wcf7`.
+    CORRECTION (2026-11-13): 117 now sends backspace `\x7f`, not `\x1b[3~`. The
+    key code is right; the mapping was the user-facing bug — on a Mac laptop
+    keyboard "Delete" IS Backspace, and on a full keyboard users expect the
+    forward-delete key to erase backwards in a terminal too. Only the emitted
+    bytes changed, so this lesson's key-code table still stands.
 
 21. **Draw order in the tab strip = z-order.** Fills → LINE separators/borders
     → labels+hint → `×` LAST, so a long shell title can never overpaint the
@@ -781,6 +788,250 @@ Vertical centering uses `CTFont::cap_height()`, not `ascent + descent`.
     auto-approves — secrets with no reviewers means the first `publish: true`
     dispatch publishes with no human gate. No remote GitHub state has been
     configured; stage 2 stays blocked.
+
+59. **Scroll wheel: three separate defects, all real (2026-11-13).** The wheel
+    "was wired" but did nothing usable. What was actually wrong, each verified
+    against the vendor source or a measured AppKit probe — not inferred:
+    (a) **Viewport indexing.** `Session::snapshot` read
+        `grid[Line(offset + line)]`. Grid rows are addressed RELATIVE TO THE LIVE
+        VIEWPORT: `Storage::compute_index` maps `Line(rows - 1 - k)` to the ring
+        slot k BELOW the bottom, i.e. `Line(rows - 1)` is the live bottom row and
+        NEGATIVE lines are scrollback. So scrolling up must read
+        `line - display_offset` — exactly alacritty's public `viewport_to_point`,
+        which is why `Term::render_lines` walks rows in descending grid order.
+        Adding the offset reads BELOW the viewport, so scrolling up painted the
+        newest rows (or blanks on a fresh session) and the grid looked frozen.
+        Measured in a pure `Term`: with `display_offset = 4` the viewport is
+        `['A','B','C','D']` via `line - offset`. Pinned by
+        `snapshot_viewport_indexing_reads_older_rows_when_scrolled`, which
+        mutates to FAIL if the sign flips.
+    (b) **Legacy deltas divided as points.** `scroll_lines` divided EVERY delta by
+        the cell height, but `NSEvent.scrollingDeltaY` is in POINTS only when
+        `hasPreciseScrollingDeltas` is YES; for an ordinary mouse wheel it is
+        already a ROW count (NSEvent.h: "When -hasPreciseScrollingDeltas returns
+        NO, multiply the returned value by line or row height"). One notch of 3
+        became `trunc(3/16) == 0` lines — literally "mouse wheel does nothing".
+        `scroll_viewport(precise, delta, cell_height, pts)` now branches on the
+        flag: precise accumulates points and divides by the row height, legacy
+        maps the row count directly (and needs no metric at all, so it also works
+        while a font preview has invalidated the cell cache).
+    (c) **Sign.** `Scroll::Delta(+n)` RAISES `display_offset` = older content
+        (verified in a pure `Term`), so a POSITIVE AppKit delta must map to NEWER
+        content and `scroll_viewport` negates - in exactly one place. The
+        `NSScrollView` clip-view comparison this lesson originally claimed was
+        NEVER actually measured: synthetic scroll events reach no `NSScrollView`
+        on this machine (see lesson 63), so that sentence was an inference written
+        as a measurement. The sign is now confirmed by a real-device trace
+        (lesson 63) instead.
+    Also: `deltaY` vs `scrollingDeltaY` is NOT a cosmetic choice for a
+    non-continuous wheel — they are numerically equal there — so a claim that
+    switching to `scrollingDeltaY` "made the wheel work" is wrong; it only matters
+    for precise events, where AppKit scales `scrollingDeltaY` above `deltaY`. The
+    8x figure came from a SYNTHETIC `CGEventCreateScrollWheelEvent`
+    (`deltaY=80` -> `scrollingDeltaY=640`); a real trackpad on macOS 26 measures
+    closer to 10x (`scrollingDeltaY=8` with `deltaY=0.8`, `4` with `0.4`). The ratio
+    is not a constant to rely on - only the fact that the PRECISE delta is the one
+    expressed in POINTS, which is what the point-to-line division needs.
+    Delivery: the view's own `scrollWheel:` override is the PRIMARY path (AppKit
+    routes a scroll event to the view under the cursor; global monitors do NOT
+    see events delivered to another target), and the single global `ScrollWheel`
+    monitor is the fallback for gestures over the transparent margin or outside
+    this app's windows. Both share `scroll_viewport` + `apply_scroll_lines` + the
+    `scrollable(height)` gate, so they cannot disagree. The `scroll: Cell<i32>`
+    ivar is GONE: `display_offset` is the grid's own clamped state and a parallel
+    counter drifts the moment output, a resize, or `set_scrollback` moves it.
+    NOT driver-verifiable: scroll gestures cannot be injected by the computer-use
+    tools here (synthetic scroll posting delivered 0 events to both a normal key
+    window and a layer-27 panel in a headless probe, while real wheel input on
+    the user's machine does reach the app). So this is verified by measurement +
+    unit tests + build gate; a real wheel/trackpad pass over the panel is still
+    owed.
+
+60. **Mouse text selection (2026-11-13) — four bugs found while landing it.**
+    The selection is alacritty's, not a hand-rolled one: `Session` exposes
+    `begin_selection` / `update_selection` / `finish_selection` / `select_line` /
+    `copy_selection` / `clear_selection` / `selected_spans` / `has_selection` /
+    `grid_size`, all over the public `Term::selection` + `Selection` +
+    `Term::selection_to_string`. Highlighting is a SNAPSHOT concern: `selection_spans`
+    projects `SelectionRange::contains` onto viewport rows via alacritty's
+    `point_to_viewport`, and `Session::snapshot` replaces both colors inside a span
+    (a uniform band, like alacritty's own renderer), so a selection follows its TEXT
+    when the wheel moves the viewport and paints nothing once scrolled out.
+    What was wrong:
+    (a) **`deepest_visible_row` did not terminate for `cell_height == 0`.** Walking
+        `row_rect` upward until it returned `None` looks equivalent to counting rows,
+        but with a zero cell height every row's bottom is the SAME
+        `PANEL_HEIGHT - GRID_TOP_PAD - header`, so `row_rect` never runs out and the
+        loop spun forever — first mistaken for "a hanging PTY test" (lesson 33), but
+        `sample <pid>` showed the test thread inside `deepest_visible_row`/`row_rect`
+        with no PTY anywhere. `sample` output is how to tell a spin from a block.
+        Fix: gate on a non-positive/non-finite metric and bound the walk by
+        `floor((height - GRID_TOP_PAD - header) / cell_height)`. A drag reaches this
+        through `grid_row_at_clamped`, so on the main thread that would have frozen
+        the panel.
+    (b) **Row mapping tested against the wrong metric.** `row_mapping_is_the_exact_inverse_of_row_rect`
+        and the `cell_hit_test` targets assumed a 20pt row while the shared
+        `TEST_CELL` is 16pt, so `top - 20.0 * 20.0` addressed row 16, not 19.
+        Derive targets from the geometry (`row_bottom(row)`) instead of literals.
+    (c) **`grid_row_at`'s boundary convention was asserted backwards.** y-up rows
+        DESCEND with the index, so `bottom + height` is a row's TOP edge — the row
+        ABOVE's bottom. The mapping is bottom-inclusive / top-exclusive, so a
+        boundary pixel belongs to exactly one row (the one above), and the row BELOW
+        starts one point UNDER the bottom edge. Both directions are now pinned.
+    (d) **`selection.is_empty()` is not "a click selects nothing".** `begin_selection`
+        anchors both ends `Side::Left` and `finish_selection` calls
+        `Selection::include_all`, which squares the sides to Left/Right — so a press
+        and release on one cell selects that ONE cell and Cmd+C copies it. Empty is
+        only start == end, or Right→Left on adjacent columns. Do not write tests that
+        expect a plain click to be empty; assert the anchor semantics alacritty
+        actually has (its own `simple_is_empty` test is the reference).
+    Ownership, which is where a panel with a GLOBAL click monitor gets bitten:
+    `selecting` is not just "a drag is in flight", it is who owns the pointer.
+    - `mouseDown:` finishes an in-flight selection instead of opening a second one,
+      and consumes the event (otherwise a second press inside the grid routes by
+      position to `click_at_screen_point` and selects the tab under the cursor).
+    - `handle_click` (the global `LeftMouseDown` monitor) returns while `selecting`:
+      lesson 11 says the monitor sees clicks delivered to the frontmost app, so the
+      SAME press that opened a selection would otherwise also hit-test by position,
+      call `select_tab`, and `select_tab` drops the selection. Dragging across the
+      strip would switch tabs mid-selection.
+    - `collapse` returns while `selecting`: a press in the transparent margin beside
+      the terminal is an OUTSIDE click the monitor cannot see the grid mapping for,
+      and new output can drive `collapse` mid-drag. A press outside the grid still
+      collapses, because `begin_grid_selection` returns false and never sets the flag.
+    - `select_tab` / `clear_text_selection` / `collapse` clear it, and each session
+      owns its own `Term::selection`, so a tab switch drops the highlight rather than
+      letting it reappear over different text. Column reflow and row rotation are
+      alacritty's job (`Term::resize` clears on a column change and `Selection::rotate`
+      on a line change; `scroll_display` never touches the selection) — do not
+      duplicate that here.
+    Cmd+C is `Route::Command(Command::Copy)` ONLY when `has_selection` is true, so an
+    empty or absent selection passes the chord through rather than copying a screen;
+    `copy_selection_to_pasteboard` also refuses an EMPTY string, because
+    `clearContents` would otherwise wipe the user's clipboard.
+    NOT driver-verifiable, same as the wheel: opening a selection needs a real
+    `mouseDown:` + `mouseDragged:` on a layer-27 panel, and the harness cannot inject
+    a drag (clicks are injectable, drags are not), so the drag/word/line gestures and
+    the Cmd+C pasteboard round-trip are a manual pass that is still owed.
+
+61. **Multi-display geometry: four defects, one root cause each (2026-11-14).**
+    (a) **`physical_notch` tested the fallback, not the measurement.** It called
+    `notch_size()` and compared the RESULT to `width/2` — but `notch_size` already
+    substitutes `NOTCH_WIDTH` (212) when the raw gap is not a notch, and 212 is
+    below half of any real display, so EVERY display reported a physical notch.
+    The harm is display RANKING: `notch_screen` treats every notch claimant as a
+    candidate and picks the LOWEST frame height among them, so a flat 480pt
+    external monitor outranks the built-in 1107pt notch and the panel is placed on
+    the wrong screen. (A genuinely notched display still measured its real gap —
+    `measured < width/2` was true there — so this defect did NOT change the pill
+    width on the notch display; do not confuse the two.) Fix:
+    `window::screen_geometry` returns the RAW numbers
+    (`gap = width - auxLeft - auxRight + 4`, `inset_top = safeAreaInsets.top`),
+    `is_physical_notch` decides from the raw gap only, and `closed_pill_size` is
+    the ONLY place the fallback is applied. Measured here: built-in gap 189/
+    width 1710 → notched; LG SDQHD aux areas both 0 → gap 2564 of 2560 → flat
+    (the old predicate returned true with pill width 212).
+    (b) **Open geometry scaled multiplicatively.** `move_to_mouse_display` did
+    `scale *= new_canvas / old_canvas`, but `reposition` (the screen-parameters
+    notification) changed `canvas` and the notch WITHOUT touching the scale. So a
+    resolution/plug change left the accumulator describing a display the panel no
+    longer sat on, and the next toggle divided by that stale `old_canvas`. A
+    1710→2560→1710 round trip ended with `width_scale = 1710/2560`: a 420pt open
+    height became ~280pt and a 640pt width ~427pt, permanently, on the display
+    whose preferences were stored. Fix: `base_canvas`/`base_screen_height` freeze
+    the startup geometry and `refresh_display_scales()` RECOMPUTES
+    `effects::display_scale(live, base)` (junk → 1.0) after every change; both
+    `reposition` and `move_to_mouse_display` set canvas AND `screen_height` then
+    refresh.
+    (c) **Open height was clamped against the canvas, not the display.**
+    `Settings::validate` bounds `open_height` by `PANEL_HEIGHT` (620), and
+    `set_target`/`motion_frame` clamped to `PANEL_HEIGHT` too, so on a display
+    shorter than the canvas the chin hangs below the bottom edge — and `grid_dims`
+    baked PTY ROWS from that same off-display height, so the shell wrapped and
+    scrolled inside a band that was never painted. Fix: `Settings::
+    effective_open_height(display_height)` (the mirror of `effective_open_width`),
+    `height_bound(display_height) = min(PANEL_HEIGHT, display_height)` for the
+    animation/paint bounds, `NotchView::open_height_target()` on every open path
+    (`expand`, `toggle`, pill click, `set_notch`, `apply_settings`), and
+    `grid_dims` takes `display_height` so rows come from the SAME clamped height
+    the silhouette is painted at. `reposition` now refreshes `screen_height` — a
+    stale one there was the second half of this bug — and reports a clamped height
+    the same way it already reports a clamped width.
+    (d) **The closed-pill click did not move to the pointer's display.** Only the
+    Carbon hotkey (`toggle`) called `move_to_mouse_display`, so clicking the pill
+    on a second display opened the terminal on the display the panel was placed
+    on, with the old canvas, centring, scale and notch. `click_at_screen_point`'
+    closed branch now runs `move_to_mouse_display()` before `expand()` — one path
+    for both entry points, and it must run BEFORE expand so the target is clamped
+    against the NEW display height.
+    Still owed a real pass: plug/unplug and a resolution change while open (the
+    notification path cannot be injected; the pure scale/clamp math is pinned by
+    `display_scales_survive_a_reposition_between_toggles` and
+    `open_rows_are_clamped_to_the_display_and_never_exceed_painted_rows`).
+
+62. **Scroll-direction preference: read the flag, do NOT negate on it
+    (2026-11-14).** The wheel followed the gesture but ignored the user's
+    "Scroll direction: natural" setting because nothing on either path ever read
+    `NSEvent::isDirectionInvertedFromDevice()`. Landing it meant threading the flag
+    from BOTH entry points (the view's `scrollWheel:` override and the global
+    `ScrollWheel` monitor in `main.rs`, through
+    `scroll_wheel_at_screen_point`/`scroll_wheel`) into ONE normalization site,
+    `scroll_direction_delta`, called before the precise/legacy split in
+    `scroll_viewport` — so neither branch and neither path can apply the preference
+    a second time. What the flag actually means, from the SDK header rather than
+    inference (`NSEvent.h`, `directionInvertedFromDevice`): "To accomplish this,
+    deltaX/Y and scrollingDeltaX/Y are automatically inverted for
+    NSEventScrollWheel events according to the user's preferences. However, for
+    some uses, the behavior should not respect the user preference. This method
+    allows you to determine when the event has been inverted and compensate by
+    multiplying -1 if needed." So AppKit folds the preference into the delivered
+    delta itself and the flag only REPORTS that it did. A terminal SHOULD respect
+    the preference, which makes the correct normalization a PASS-THROUGH; negating
+    on the flag would undo AppKit's inversion and scroll the notch AGAINST the
+    system setting — the exact double-inversion the task warned about. The flag is
+    still an explicit parameter so any future compensation stays visible, singular,
+    and pinned by `scroll_direction_flag_never_double_inverts` (mutating the site to
+    `if device_inverted { -delta_y }` makes that test FAIL, verified).
+    Why the inversion cannot be reproduced here: a headless probe on macOS 26 built
+    `NSEvent`s from `CGEventCreateScrollWheelEvent` (pixel and line units) while
+    forcing `com.apple.swipescrolldirection` true and false — every event reported
+    `isDirectionInvertedFromDevice == false` with an un-negated delta, because the
+    inversion is applied upstream on the real device stream before AppKit builds the
+    event. Do not conclude "the flag is always false" from that: it is a property of
+    synthetic events, not of the API.
+
+63. **Scroll direction CLOSED by a real-device trace (2026-11-14).** Lesson 62's
+    end-to-end check is now done, and the answer is that the existing mapping is
+    CORRECT — no code change was warranted. How it was settled, since every
+    synthetic route is dead here: `CGEventPost(tap: .cghidEventTap)` delivers ZERO
+    `scrollWheel:` callbacks to a live `NSScrollView` inside a live window and run
+    loop (the probe could only ever print "NO MOVEMENT"), so a probe cannot produce
+    the contract. Instead a TEMPORARY trace module logged
+    `precise/inverted/scrollingDeltaY/deltaY/lines` from both entry points, launched
+    through launch.sh, and the user scrolled on the real trackpad: 640 events
+    captured. The module and its `/tmp` writes were then deleted (this repo ships
+    with no debug writes in `src/`). Measured:
+    (a) Every event arrived on the PRIMARY path (the `scrollWheel:` override), never
+    the global-monitor fallback, with `precise=true` and `inverted=false`.
+    (b) `inverted=false` is correct, not a synthetic artifact: the user's domain has
+    `com.apple.swipescrolldirection = 0` ("Scroll direction: natural" OFF), so AppKit
+    folds no inversion into the delta and the flag reports exactly that. The
+    pass-through in `scroll_direction_delta` is therefore the right normalization
+    here, and stays right when the setting is ON (AppKit then delivers
+    already-inverted deltas with the flag true).
+    (c) The delta really is POINTS — `scrollingDeltaY=8` paired with `deltaY=0.4`,
+    the 8x ratio lesson 59 predicted — and the point→line mapping produced a
+    sensible mix (`lines` from −11 to +10 with sub-line carry absorbed), so one
+    notch of a trackpad glide moves rows instead of truncating to 0.
+    (d) Direction agreed with the user's perception. With natural OFF, finger-up
+    delivers a POSITIVE `scrollingDeltaY`; `total = pts - delta_y` goes negative, so
+    `Scroll::Delta(-n)` LOWERS `display_offset` = newer content, which is what
+    classic scrolling means (finger up pushes the document down). The single
+    negation in `scroll_viewport` is correct and must stay in that one place.
+    Do NOT "fix" the direction by negating on `isDirectionInvertedFromDevice` —
+    lesson 62's double-inversion. If direction ever looks wrong on a machine with
+    natural scrolling ON, re-trace with a real gesture before touching the sign.
+
 
 ## Repo / process rules
 

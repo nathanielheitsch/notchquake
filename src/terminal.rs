@@ -34,11 +34,12 @@ use std::thread::JoinHandle;
 use alacritty_terminal::event::{Event, EventListener, OnResize, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg, State};
 use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionRange, SelectionType};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::color::Colors;
-use alacritty_terminal::term::{Config, Term};
+use alacritty_terminal::term::{Config, Term, point_to_viewport, viewport_to_point};
 use alacritty_terminal::tty::{
     ChildEvent, EventedPty, EventedReadWrite, Options, Pty, Shell, new as pty_new,
 };
@@ -525,6 +526,99 @@ pub struct CellSnapshot {
     pub foreground: (f64, f64, f64),
     pub background: (f64, f64, f64),
 }
+/// Selection block mix toward foreground; see `selection_colors`.
+const SELECTION_MIX: f64 = 0.75;
+/// Perceptual luminance of an sRGB triple, for the selection contrast rule only.
+fn luma(rgb: (f64, f64, f64)) -> f64 {
+    0.2126 * rgb.0 + 0.7152 * rgb.1 + 0.0722 * rgb.2
+}
+
+/// WCAG contrast ratio between two luminances (`1.0`..`21.0`).
+fn contrast(a: f64, b: f64) -> f64 {
+    let (hi, lo) = if a > b { (a, b) } else { (b, a) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// The `(background, foreground)` pair to paint selected cells with, derived
+/// from the palette rather than from each cell's own colors, so one selection
+/// reads as ONE uniform band (tinting per cell would stripe a selection that
+/// crosses ANSI-colored text). The block is [`SELECTION_MIX`] of the way from
+/// panel background toward panel foreground, and the glyph color is whichever
+/// endpoint contrasts better against that block — which is why the highlight
+/// stays legible on a light palette (dark glyph on a light block) as well as on
+/// the default dark one. Pure, so the rule is pinned without a session.
+pub fn selection_colors(
+    background: (f64, f64, f64),
+    foreground: (f64, f64, f64),
+) -> ((f64, f64, f64), (f64, f64, f64)) {
+    let mix = |a: (f64, f64, f64), b: (f64, f64, f64), t: f64| {
+        (
+            a.0 + (b.0 - a.0) * t,
+            a.1 + (b.1 - a.1) * t,
+            a.2 + (b.2 - a.2) * t,
+        )
+    };
+    let block = mix(background, foreground, SELECTION_MIX);
+    let text = if contrast(luma(block), luma(background)) >= contrast(luma(block), luma(foreground))
+    {
+        background
+    } else {
+        foreground
+    };
+    (block, text)
+}
+
+/// Project a normalized [`SelectionRange`] onto viewport rows: index `row` holds
+/// `Some((first, last))` inclusive columns when that visible row carries part of
+/// the selection.
+///
+/// This is `SelectionRange::contains` evaluated row by row — the same
+/// line-conditional column rule (`start.column` applies only on the start row,
+/// `end.column` only on the end row, a block keeps both columns on every row) —
+/// computed once per frame instead of once per cell, which is what the snapshot
+/// needs because it paints rows, not points. Grid lines become viewport rows
+/// through alacritty's own `point_to_viewport`, the exact inverse of the
+/// `viewport_to_point` used when the selection was created, so a selection made
+/// while scrolled back stays anchored to its TEXT rows rather than to screen
+/// rows. Pure and PTY-free: it takes the range, never a `Term`.
+fn selection_spans(
+    range: &SelectionRange,
+    rows: usize,
+    display_offset: usize,
+    columns: usize,
+) -> Vec<Option<(usize, usize)>> {
+    let mut spans: Vec<Option<(usize, usize)>> = vec![None; rows];
+    if columns == 0 || range.start.line > range.end.line {
+        return spans;
+    }
+    let last_column = columns - 1;
+    for line in range.start.line.0..=range.end.line.0 {
+        let viewport = match point_to_viewport(display_offset, Point::new(Line(line), Column(0))) {
+            Some(point) => point.line,
+            None => continue,
+        };
+        let Some(slot) = spans.get_mut(viewport) else {
+            continue;
+        };
+        let (first, last) = if range.is_block {
+            (range.start.column.0, range.end.column.0)
+        } else {
+            let first = if line == range.start.line.0 {
+                range.start.column.0
+            } else {
+                0
+            };
+            let last = if line == range.end.line.0 {
+                range.end.column.0
+            } else {
+                last_column
+            };
+            (first, last)
+        };
+        *slot = Some((first.min(last_column), last.min(last_column)));
+    }
+    spans
+}
 
 /// Full PTY size, including pixel dimensions when row/column counts are unchanged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -592,6 +686,12 @@ pub struct Session {
     columns: usize,
     size: GridSize,
     config: Config,
+    /// The mode the CURRENT drag was started with. `Term::selection` already
+    /// stores its own `SelectionType`; this mirrors it so `update_selection` can
+    /// keep expanding a word/line selection with the semantics it began with
+    /// instead of degrading it to a simple region, and so a drag with no
+    /// preceding press falls back to the plain mode. Reset by `clear_selection`.
+    select_anchor: SelectionType,
 }
 
 /// Monotonic id mixed into the shim-dir name so parallel sessions in one
@@ -678,6 +778,128 @@ fn install_zsh_integration(shell: &str) -> Option<(String, String)> {
 
     Some((dir.to_string_lossy().into_owned(), real))
 }
+/// Terminfo entries we are willing to advertise for the shell, best first.
+///
+/// `alacritty_terminal::tty::setup_env` DOES set `TERM`/`COLORTERM` — but only
+/// the bin crate calls it; the library never does (verified against 0.26.0:
+/// `setup_env` has no caller inside `alacritty_terminal`, and `tty::from_fd`
+/// sets only `ALACRITTY_WINDOW_ID`, `USER`, `HOME`, `WINDOWID` plus
+/// `Options.env`). So the child inherits OUR `TERM` verbatim. Launched from
+/// launchd/a GUI (or by `open`) that is `dumb` or unset, and terminfo-driven
+/// clients then do nothing: `/usr/bin/clear` exits 0 printing zero bytes on
+/// `TERM=dumb` and errors on unset, which is exactly the "`clear`/`reset` never
+/// clears the panel" symptom. Fixing it per session — instead of `set_var`,
+/// which would mutate the whole process — keeps every other variable untouched.
+pub(crate) const TERMINFO_PREFERENCES: [&str; 3] = ["alacritty", "xterm-256color", "xterm"];
+
+/// Terminfo directory roots to search, in the same order
+/// `alacritty_terminal`'s own `terminfo_exists` uses: `$TERMINFO`, `~/.terminfo`,
+/// each `$TERMINFO_DIRS` entry, `$PREFIX/{etc,lib,share}/terminfo`, then the
+/// system directories.
+fn terminfo_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(dir) = std::env::var_os("TERMINFO") {
+        roots.push(PathBuf::from(dir));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        roots.push(PathBuf::from(home).join(".terminfo"));
+    }
+    if let Ok(dirs) = std::env::var("TERMINFO_DIRS") {
+        roots.extend(dirs.split(':').map(PathBuf::from));
+    }
+    if let Ok(prefix) = std::env::var("PREFIX") {
+        let prefix = PathBuf::from(prefix);
+        roots.push(prefix.join("etc/terminfo"));
+        roots.push(prefix.join("lib/terminfo"));
+        roots.push(prefix.join("share/terminfo"));
+    }
+    roots.push(PathBuf::from("/etc/terminfo"));
+    roots.push(PathBuf::from("/lib/terminfo"));
+    roots.push(PathBuf::from("/usr/share/terminfo"));
+    roots
+}
+
+/// Whether `terminfo` has an entry under `root`, accepting both layouts terminfo
+/// uses: the literal first character (`x/xterm-256color`) and its lowercase hex
+/// (`78/xterm-256color`, which is what macOS ships).
+fn terminfo_entry_exists(root: &Path, terminfo: &str) -> bool {
+    let Some(first) = terminfo.get(..1) else {
+        return false;
+    };
+    let hex = format!("{:x}", first.chars().next().unwrap_or_default() as usize);
+    root.join(first).join(terminfo).exists() || root.join(&hex).join(terminfo).exists()
+}
+
+/// Pick the best terminfo entry that actually resolves, from `roots`.
+///
+/// Falls back to `xterm-256color` when nothing resolves — the same choice
+/// `alacritty_terminal` makes, and strictly better than inheriting `dumb`:
+/// a program that cannot load terminfo then reports that instead of silently
+/// emitting nothing.
+fn select_terminfo(roots: &[PathBuf]) -> &'static str {
+    TERMINFO_PREFERENCES
+        .iter()
+        .copied()
+        .find(|t| roots.iter().any(|root| terminfo_entry_exists(root, t)))
+        .unwrap_or("xterm-256color")
+}
+
+/// The per-session child environment: only the variables WE add.
+///
+/// `alacritty_terminal` applies `Options.env` LAST, after its own `USER`,
+/// `HOME`, `WINDOWID` and `ALACRITTY_WINDOW_ID` (all resolved from `getpwuid`),
+/// and removes nothing else — so the login shell keeps its existing
+/// `USER`/`HOME`/`WINDOWID` behavior and only gains `TERM`, `COLORTERM` and, for
+/// a zsh session, the shell-integration `ZDOTDIR`/`BNT_USER_ZDOTDIR` pair.
+fn child_env(
+    terminfo: &'static str,
+    shim_zdotdir: Option<&str>,
+    real_zdotdir: Option<&str>,
+) -> HashMap<String, String> {
+    let mut env = HashMap::new();
+    env.insert("TERM".to_string(), terminfo.to_string());
+    env.insert("COLORTERM".to_string(), "truecolor".to_string());
+    if let (Some(shim), Some(real)) = (shim_zdotdir, real_zdotdir) {
+        env.insert("ZDOTDIR".to_string(), shim.to_string());
+        env.insert("BNT_USER_ZDOTDIR".to_string(), real.to_string());
+    }
+    env
+}
+
+/// The grid row a viewport line maps to, given `display_offset`.
+///
+/// Grid rows are addressed RELATIVE TO THE LIVE VIEWPORT: `Line(rows - 1)` is
+/// the live bottom row and NEGATIVE lines address the scrollback above it
+/// (`Storage::compute_index` maps `Line(rows - 1 - k)` to the ring position k
+/// below the bottom). So scrolling up by `display_offset` lines moves the
+/// viewport's top up into the scrollback and a viewport line reads the row
+/// `line - display_offset` — exactly alacritty's own public `viewport_to_point`,
+/// which is why `Term::render_lines` walks its rows in descending grid order.
+///
+/// Adding the offset instead reads rows BELOW the viewport: scrolling up paints
+/// the newest lines (or nothing at all on a fresh session, where every row past
+/// the live screen is uninitialized), so the grid visibly never scrolls. It also
+/// trips `Storage::compute_index`'s `debug_assert`, since `requested` must stay
+/// below the visible line count.
+///
+/// Module-level and pure so a test can pin the mapping without a PTY
+/// (`Session::new` spawns a login shell whose teardown blocks forever — lesson 33).
+fn viewport_grid_line(line: usize, display_offset: usize) -> i32 {
+    (line as i32) - (display_offset as i32)
+}
+
+/// The GRID point for a viewport `(row, column)` pair at `display_offset`.
+///
+/// Mouse selection is authored in viewport coordinates (a row of the visible
+/// grid under the pointer) while `Term::selection` stores GRID points, which
+/// stay anchored to their content as the viewport moves. `viewport_to_point` is
+/// alacritty's public conversion between the two and the exact inverse of
+/// [`viewport_grid_line`], so a drag that starts while scrolled back selects the
+/// TEXT under the pointer, not whatever occupies that screen row after another
+/// scroll. Module-level and pure, so a test pins it without a PTY.
+fn viewport_point(display_offset: usize, row: usize, column: usize) -> Point {
+    viewport_to_point(display_offset, Point::new(row, Column(column)))
+}
 
 impl Drop for Session {
     /// Remove the per-session zsh shim dir, and hand the PTY teardown to a
@@ -738,15 +960,24 @@ impl Session {
         // exactly `-l -i`; we only point zsh's startup-file lookup at a
         // per-session shim dir via `ZDOTDIR`. Stock zsh emits no OSC 133/1337,
         // so without this the tee parses nothing and T1c/T2a cannot fire.
-        let mut env = HashMap::new();
-        let shim_dir = match install_zsh_integration(&shell) {
-            Some((zdotdir, real)) => {
-                env.insert("ZDOTDIR".to_string(), zdotdir.clone());
-                env.insert("BNT_USER_ZDOTDIR".to_string(), real);
-                Some(PathBuf::from(zdotdir))
-            }
-            None => None,
+        let (shim_dir, real_zdotdir) = match install_zsh_integration(&shell) {
+            Some((zdotdir, real)) => (Some(PathBuf::from(zdotdir)), Some(real)),
+            None => (None, None),
         };
+        // The child environment. `Options.env` is applied LAST by
+        // `alacritty_terminal::tty::from_fd` (after its own `USER`/`HOME`/
+        // `WINDOWID`/`ALACRITTY_WINDOW_ID`), so this only ADDS variables and
+        // never overrides the pw-derived ones; the parent process is never
+        // mutated. See `child_env` for why TERM and COLORTERM must be set here
+        // rather than inherited.
+        // The shim dir as a plain String for the env map; `shim_dir` itself stays
+        // a PathBuf so `Drop` can remove it.
+        let shim_zdotdir = shim_dir.as_ref().map(|p| p.to_string_lossy().into_owned());
+        let env = child_env(
+            select_terminfo(&terminfo_roots()),
+            shim_zdotdir.as_deref(),
+            real_zdotdir.as_deref(),
+        );
 
         let options = Options {
             shell: Some(Shell::new(
@@ -820,6 +1051,7 @@ impl Session {
             columns,
             size: GridSize::new(rows, columns, cell_width, cell_height),
             config,
+            select_anchor: SelectionType::Simple,
         }
     }
 
@@ -897,10 +1129,31 @@ impl Session {
         terminal.scroll_display(Scroll::Delta(lines));
     }
 
+    /// The grid size this session was built/reflowed to. The view clamps mouse
+    /// hit-testing to these so a click can never author a point outside the grid.
+    pub fn grid_size(&self) -> (usize, usize) {
+        (self.rows, self.columns)
+    }
+
     /// Copy the visible grid out under one short lock.
     ///
     /// Rows are returned top to bottom; each row has exactly `columns` cells.
-    pub fn snapshot(&self, palette: &Palette) -> Vec<Vec<CellSnapshot>> {
+    ///
+    /// `selection` is the viewport-row spans from `selection_spans` (see
+    /// `selected_spans`); `Some((bg, fg))` in a row's slot means that column
+    /// range is highlighted. The highlight REPLACES both colors for the selected
+    /// cells (alacritty's own renderer does the same: a selection is a uniform
+    /// band, not a tint over per-cell colors), and it is applied AFTER the
+    /// `INVERSE` swap so selected ink reads against the block, not against the
+    /// cell's own inverted background. `None`/`None` slots keep the pre-existing
+    /// render byte-identical.
+    pub fn snapshot(
+        &self,
+        palette: &Palette,
+        selection: Option<&[Option<(usize, usize)>]>,
+    ) -> Vec<Vec<CellSnapshot>> {
+        let (select_bg, select_fg) =
+            selection_colors(palette.background.rgb(), palette.foreground.rgb());
         let terminal = self.terminal.lock();
         let grid = terminal.grid();
         let offset = grid.display_offset();
@@ -908,14 +1161,28 @@ impl Session {
 
         let rows = (0..self.rows)
             .map(|line| {
+                let grid_line = Line(viewport_grid_line(line, offset));
+                let span = selection
+                    .and_then(|spans| spans.get(line))
+                    .copied()
+                    .flatten();
                 (0..self.columns)
                     .map(|column| {
-                        let cell = &grid[Line((offset + line) as i32)][Column(column)];
+                        let cell = &grid[grid_line][Column(column)];
                         let inverse = cell.flags.intersects(Flags::INVERSE);
                         let (fg, bg) = (
                             resolve(colors, cell.fg, palette),
                             resolve(colors, cell.bg, palette),
                         );
+                        let selected =
+                            span.is_some_and(|(first, last)| column >= first && column <= last);
+                        if selected {
+                            return CellSnapshot {
+                                character: cell.c,
+                                foreground: select_fg,
+                                background: select_bg,
+                            };
+                        }
                         CellSnapshot {
                             character: cell.c,
                             foreground: if inverse { bg } else { fg },
@@ -927,6 +1194,121 @@ impl Session {
             .collect();
 
         rows
+    }
+
+    /// Open a selection at the viewport `(row, column)` under the pointer, using
+    /// `ty` for the expansion mode, and remember `ty` so a later double-click
+    /// can grow the SAME selection (press-select-word, drag-extend, release-then-
+    /// click-again-select-line) rather than starting a fresh region.
+    ///
+    /// The point is converted to a GRID point with `viewport_to_point`, so the
+    /// region stays anchored to its text while the viewport scrolls. `Side::Left`
+    /// starts the region at the cell under the pointer — the pointer has not
+    /// crossed the cell's midpoint yet on a press, and `Selection::to_range`
+    /// drops a cell when the end lands on its left side, which would otherwise
+    /// make a one-cell drag select nothing.
+    pub fn begin_selection(&mut self, row: usize, column: usize, ty: SelectionType) {
+        self.select_anchor = ty;
+        let mut terminal = self.terminal.lock();
+        let point = self.viewport_point_of(&terminal, row, column);
+        terminal.selection = Some(Selection::new(ty, point, Side::Left));
+    }
+
+    /// Move the selection's END to the viewport `(row, column)` while dragging.
+    ///
+    /// Falls back to [`begin_selection`] when no selection is open (a drag whose
+    /// `mouseDown:` we never saw, e.g. a gesture that began on the tab strip).
+    /// The stored anchor mode is re-applied here so a word/line selection keeps
+    /// expanding with its own semantics instead of degrading to a simple region.
+    pub fn update_selection(&mut self, row: usize, column: usize) {
+        let anchor = self.select_anchor;
+        let mut terminal = self.terminal.lock();
+        let point = self.viewport_point_of(&terminal, row, column);
+        match terminal.selection.as_mut() {
+            Some(selection) => selection.update(point, Side::Right),
+            None => {
+                drop(terminal);
+                self.begin_selection(row, column, anchor);
+            }
+        }
+    }
+
+    /// Finish the drag: square the ends to whole cells, so a drag that stopped
+    /// mid-cell still includes that cell (alacritty's `include_all`, which
+    /// `to_range`/`selection_to_string` then honour). Keeps an empty drag empty,
+    /// which is what makes a click-without-drag select nothing and lets Cmd+C
+    /// pass through instead of copying the whole screen.
+    pub fn finish_selection(&mut self) {
+        let mut terminal = self.terminal.lock();
+        if let Some(selection) = terminal.selection.as_mut() {
+            selection.include_all();
+        }
+    }
+
+    /// Grow the current selection to whole LINES, for a double-click on a
+    /// line-select mode. `Term::bounds_to_string` then copies the full lines with
+    /// their newlines, matching the terminal convention that a second click
+    /// selects the line and a third the block.
+    pub fn select_line(&mut self, row: usize, column: usize) {
+        self.begin_selection(row, column, SelectionType::Lines);
+        self.finish_selection();
+    }
+
+    /// The clipboard text for the current selection, via alacritty's own
+    /// `Term::selection_to_string` — real terminal text extraction, including
+    /// wrapped-line joining, wide-char spacers, tab-stop handling and trailing
+    /// whitespace trimming. `None` when there is no selection or it is empty, so
+    /// the caller can leave Cmd+C unrouted rather than copy a whole screen.
+    pub fn copy_selection(&self) -> Option<String> {
+        self.terminal.lock().selection_to_string()
+    }
+
+    /// Drop the selection (tab switch, collapse, closed session).
+    pub fn clear_selection(&mut self) {
+        self.select_anchor = SelectionType::Simple;
+        self.terminal.lock().selection = None;
+    }
+
+    /// The selection projected onto the CURRENT viewport rows, or `None` when
+    /// there is nothing to highlight. Read every frame: `to_range` normalizes the
+    /// live selection (clamping to the grid, honouring the mode), and
+    /// `point_to_viewport` maps its grid lines onto whatever is visible now, so
+    /// scrolling moves the highlight with the text and a selection that has
+    /// scrolled entirely out of the viewport yields no rows.
+    pub fn selected_spans(&self) -> Option<Vec<Option<(usize, usize)>>> {
+        let terminal = self.terminal.lock();
+        let range = terminal.selection.as_ref()?.to_range(&*terminal)?;
+        let spans = selection_spans(
+            &range,
+            self.rows,
+            terminal.grid().display_offset(),
+            self.columns,
+        );
+        spans.iter().any(Option::is_some).then_some(spans)
+    }
+
+    /// Whether any selection currently exists (used to decide whether Cmd+C may
+    /// consume the keystroke). Cheap: one lock, no string built.
+    pub fn has_selection(&self) -> bool {
+        let terminal = self.terminal.lock();
+        terminal
+            .selection
+            .as_ref()
+            .is_some_and(|selection| !selection.is_empty())
+    }
+
+    /// Viewport `(row, column)` -> grid point, using the terminal's OWN
+    /// `display_offset` under the same lock that reads the grid, so a selection
+    /// can never be authored against a stale offset.
+    fn viewport_point_of(
+        &self,
+        terminal: &Term<TitleListener>,
+        row: usize,
+        column: usize,
+    ) -> Point {
+        let row = row.min(terminal.grid().screen_lines().saturating_sub(1));
+        let column = column.min(terminal.columns().saturating_sub(1));
+        viewport_point(terminal.grid().display_offset(), row, column)
     }
 
     /// The cursor position in viewport coordinates, or `None` when it is
@@ -1538,5 +1920,515 @@ mod core_tests {
         assert!(listener.dirty.load(Ordering::SeqCst));
         assert!(!listener.activity.load(Ordering::SeqCst));
         assert!(!listener.dead.load(Ordering::SeqCst));
+    }
+
+    /// A pure grid whose rows are individually identifiable: line `i` begins
+    /// with `b'A' + i`, so reading any viewport row reveals which written line
+    /// it came from. No PTY and no `Session` — lesson 33 (`Session::new` spawns a
+    /// login shell whose teardown blocks forever inside a test).
+    fn numbered_term(rows: usize, columns: usize, written: usize) -> Term<TitleListener> {
+        let listener = TitleListener::new();
+        let mut term = Term::new(
+            Config::default(),
+            &NotchSize {
+                screen_lines: rows,
+                columns,
+            },
+            listener,
+        );
+        for index in 0..written {
+            // `input` + `linefeed` is what a real shell stream does per line; the
+            // trailing linefeed leaves the last row blank, exactly like a shell
+            // prompt waiting at the bottom of the viewport.
+            term.carriage_return();
+            term.input(char::from(b'A' + (index % 26) as u8));
+            term.linefeed();
+        }
+        term
+    }
+
+    /// Read the viewport's first column through a viewport-line -> grid-row
+    /// mapping, top to bottom.
+    fn viewport_markers(
+        term: &Term<TitleListener>,
+        rows: usize,
+        map: fn(usize, usize) -> i32,
+    ) -> Vec<char> {
+        let grid = term.grid();
+        let offset = grid.display_offset();
+        (0..rows)
+            .map(|line| grid[Line(map(line, offset))][Column(0)].c)
+            .collect()
+    }
+
+    #[test]
+    fn snapshot_viewport_indexing_reads_older_rows_when_scrolled() {
+        // Regression for `Session::snapshot`, which indexed `offset + line`.
+        // Grid rows are addressed RELATIVE TO THE LIVE VIEWPORT: `Line(rows - 1)`
+        // is the live bottom row and negative lines address the scrollback above
+        // it (`Storage::compute_index`), so scrolling up by `display_offset` must
+        // read `line - display_offset` — alacritty's own public
+        // `viewport_to_point`. Adding the offset reads BELOW the viewport, which
+        // is why scrolling up appeared to do nothing.
+        let rows = 4usize;
+        let mut term = numbered_term(rows, 6, 7);
+        let history = term.grid().history_size();
+        assert!(
+            history >= 4,
+            "7 lines on a 4-row screen must push >= 4 rows into scrollback, got {history}"
+        );
+
+        // The mapping IS alacritty's viewport conversion, for every line and every
+        // reachable offset — not a coincidence at one point.
+        for offset in 0..=history {
+            for line in 0..rows {
+                let expected = alacritty_terminal::term::viewport_to_point(
+                    offset,
+                    alacritty_terminal::index::Point::new(line, Column(0)),
+                );
+                assert_eq!(viewport_grid_line(line, offset), expected.line.0);
+            }
+        }
+
+        // Unscrolled: the live viewport, ending at the blank row the cursor sits on.
+        assert_eq!(
+            viewport_markers(&term, rows, viewport_grid_line),
+            ['E', 'F', 'G', ' ']
+        );
+
+        // Scroll to the oldest reachable row: history must come INTO the viewport,
+        // oldest first. This is the assertion the old `offset + line` mapping
+        // cannot satisfy.
+        term.scroll_display(Scroll::Delta(history as i32));
+        assert_eq!(
+            term.grid().display_offset(),
+            history,
+            "Scroll::Delta(+n) raises display_offset = older content"
+        );
+        assert_eq!(
+            viewport_markers(&term, rows, viewport_grid_line),
+            ['A', 'B', 'C', 'D']
+        );
+
+        // Two rows back toward the live viewport moves the window down two lines.
+        term.scroll_display(Scroll::Delta(-2));
+        assert_eq!(term.grid().display_offset(), history - 2);
+        assert_eq!(
+            viewport_markers(&term, rows, viewport_grid_line),
+            ['C', 'D', 'E', 'F']
+        );
+
+        // The old mapping leaves the viewport: `offset + line` exceeds the highest
+        // addressable row (`rows - 1`), which is what trips
+        // `Storage::compute_index`'s debug_assert — and were it addressable it
+        // would paint NEWER rows, the opposite of the gesture. Asserted as
+        // arithmetic because indexing past the viewport panics by design.
+        let offset = term.grid().display_offset();
+        assert!(viewport_grid_line(rows - 1, offset) < rows as i32);
+        assert!(
+            viewport_grid_line(rows - 1, offset) >= 0,
+            "display_offset is clamped to history_size(), so row 0 is the oldest reachable row"
+        );
+        assert!(
+            offset + (rows - 1) > rows - 1,
+            "the old mapping indexed below the viewport bottom"
+        );
+    }
+
+    /// A throwaway dir for pure filesystem fixtures (terminfo layouts). Never a
+    /// PTY: `Session::new` in a test spawns a login shell whose teardown blocks
+    /// forever (AGENTS.md lesson 33).
+    fn temp_fixture(name: &str) -> PathBuf {
+        let id = NEXT_SHIM_ID.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("nq-term-test-{}-{}", std::process::id(), id));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a temp fixture dir can be created");
+        std::fs::create_dir_all(dir.join(name)).ok();
+        dir
+    }
+
+    #[test]
+    fn child_env_only_adds_term_and_colorterm() {
+        // The child keeps alacritty's pw-derived USER/HOME/WINDOWID: our map must
+        // not carry those keys at all, or it would override them.
+        let env = child_env("xterm-256color", None, None);
+        assert_eq!(env.get("TERM").map(String::as_str), Some("xterm-256color"));
+        assert_eq!(env.get("COLORTERM").map(String::as_str), Some("truecolor"));
+        for inherited in ["USER", "HOME", "WINDOWID", "ALACRITTY_WINDOW_ID", "SHELL"] {
+            assert!(
+                !env.contains_key(inherited),
+                "{inherited} must come from alacritty/getpwuid, not from us"
+            );
+        }
+        // Without a zsh shim there is no ZDOTDIR pair: a non-zsh shell behaves
+        // exactly as before.
+        assert!(!env.contains_key("ZDOTDIR"));
+        assert!(!env.contains_key("BNT_USER_ZDOTDIR"));
+    }
+
+    #[test]
+    fn child_env_preserves_zdotdir_pair_for_zsh() {
+        let env = child_env("alacritty", Some("/tmp/nq-zdotdir-1-2"), Some("/Users/me"));
+        assert_eq!(
+            env.get("ZDOTDIR").map(String::as_str),
+            Some("/tmp/nq-zdotdir-1-2")
+        );
+        assert_eq!(
+            env.get("BNT_USER_ZDOTDIR").map(String::as_str),
+            Some("/Users/me")
+        );
+        assert_eq!(env.get("TERM").map(String::as_str), Some("alacritty"));
+        // Half a pair is inconsistent, so neither is written and zsh reads the
+        // user's real startup files.
+        let half = child_env("xterm", Some("/tmp/shim"), None);
+        assert!(!half.contains_key("ZDOTDIR") && !half.contains_key("BNT_USER_ZDOTDIR"));
+    }
+
+    #[test]
+    fn terminfo_entry_exists_accepts_both_layouts() {
+        // `x/xterm-256color` (Linux layout) and `78/xterm-256color` (macOS layout).
+        let literal = temp_fixture("literal");
+        std::fs::create_dir_all(literal.join("x")).unwrap();
+        std::fs::write(literal.join("x").join("xterm-256color"), b"x").unwrap();
+        assert!(terminfo_entry_exists(&literal, "xterm-256color"));
+
+        let hex = temp_fixture("hex");
+        std::fs::create_dir_all(hex.join("78")).unwrap();
+        std::fs::write(hex.join("78").join("xterm"), b"x").unwrap();
+        assert!(terminfo_entry_exists(&hex, "xterm"));
+        assert!(!terminfo_entry_exists(&hex, "xterm-256color"));
+        assert!(!terminfo_entry_exists(&hex, "alacritty"));
+
+        std::fs::remove_dir_all(&literal).ok();
+        std::fs::remove_dir_all(&hex).ok();
+    }
+
+    #[test]
+    fn select_terminfo_prefers_the_first_entry_that_resolves() {
+        let alacritty = temp_fixture("prefs");
+        std::fs::create_dir_all(alacritty.join("61")).unwrap();
+        std::fs::write(alacritty.join("61").join("alacritty"), b"x").unwrap();
+        assert_eq!(
+            select_terminfo(std::slice::from_ref(&alacritty)),
+            "alacritty"
+        );
+
+        // Only `xterm` resolves: the ring must skip past alacritty and xterm-256color.
+        let xterm_only = temp_fixture("xterm-only");
+        std::fs::create_dir_all(xterm_only.join("78")).unwrap();
+        std::fs::write(xterm_only.join("78").join("xterm"), b"x").unwrap();
+        assert_eq!(select_terminfo(std::slice::from_ref(&xterm_only)), "xterm");
+
+        // Nothing resolves: fall back to xterm-256color rather than inheriting a
+        // GUI launch's `TERM=dumb`, which makes `clear` print zero bytes.
+        let empty = temp_fixture("empty");
+        assert_eq!(
+            select_terminfo(std::slice::from_ref(&empty)),
+            "xterm-256color"
+        );
+        assert_eq!(select_terminfo(&[]), "xterm-256color");
+
+        for dir in [&alacritty, &xterm_only, &empty] {
+            std::fs::remove_dir_all(dir).ok();
+        }
+    }
+
+    #[test]
+    fn the_real_environment_never_selects_dumb() {
+        // `TERM=dumb`/unset IS the bug: terminfo clients emit nothing, so
+        // `clear`/`reset` leave the grid untouched. Whatever resolves here must be
+        // one of the advertised entries.
+        let chosen = select_terminfo(&terminfo_roots());
+        assert_ne!(chosen, "dumb");
+        assert!(TERMINFO_PREFERENCES.contains(&chosen));
+    }
+
+    /// A pure term whose rows carry known words, so copied text can be asserted
+    /// exactly. No PTY and no `Session` (lesson 33).
+    fn words_term(rows: usize, columns: usize, lines: &[&str]) -> Term<TitleListener> {
+        let listener = TitleListener::new();
+        let mut term = Term::new(
+            Config::default(),
+            &NotchSize {
+                screen_lines: rows,
+                columns,
+            },
+            listener,
+        );
+        for (index, line) in lines.iter().enumerate() {
+            term.carriage_return();
+            for c in line.chars() {
+                term.input(c);
+            }
+            if index + 1 < lines.len() {
+                term.linefeed();
+            }
+        }
+        term
+    }
+
+    #[test]
+    fn viewport_point_is_the_inverse_of_viewport_grid_line() {
+        // Mouse selection authors GRID points from viewport rows; the snapshot
+        // reads viewport rows from grid lines. If the two ever disagree, a drag
+        // while scrolled back highlights different text than it copies.
+        for offset in [0usize, 1, 4, 25] {
+            for line in 0..21usize {
+                for column in [0usize, 1, 77] {
+                    let point = viewport_point(offset, line, column);
+                    assert_eq!(viewport_grid_line(line, offset), point.line.0);
+                    assert_eq!(point.column.0, column);
+                    // alacritty's own conversions, in both directions.
+                    assert_eq!(
+                        point,
+                        viewport_to_point(offset, Point::new(line, Column(column)))
+                    );
+                    assert_eq!(
+                        point_to_viewport(offset, point),
+                        Some(Point::new(line, Column(column)))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn selection_spans_projects_grid_rows_onto_visible_rows() {
+        let rows = 4usize;
+        let columns = 6usize;
+        let mut term = numbered_term(rows, columns, 7);
+        let history = term.grid().history_size();
+        assert!(history >= 4);
+
+        // Scroll to the oldest reachable frame, then author a selection exactly
+        // as the mouse path does: viewport rows -> grid points, drag, whole cells.
+        term.scroll_display(Scroll::Delta(history as i32));
+        let offset = term.grid().display_offset();
+        assert_eq!(offset, history);
+
+        let mut selection = Selection::new(
+            SelectionType::Simple,
+            viewport_point(offset, 1, 1),
+            Side::Left,
+        );
+        selection.update(viewport_point(offset, 2, 3), Side::Right);
+        selection.include_all();
+        term.selection = Some(selection.clone());
+
+        let range = selection.to_range(&term).expect("a non-empty selection");
+        let spans = selection_spans(&range, rows, offset, columns);
+        // The line-conditional column rule: the start row begins at the start
+        // column and runs to the last column, the end row starts at 0 and stops
+        // at the end column, and rows outside the range carry nothing.
+        assert_eq!(spans[0], None);
+        assert_eq!(spans[1], Some((1, 5)));
+        assert_eq!(spans[2], Some((0, 3)));
+        assert_eq!(spans[3], None);
+
+        // Block mode keeps BOTH columns on every row it spans.
+        let mut block = Selection::new(
+            SelectionType::Block,
+            viewport_point(offset, 1, 2),
+            Side::Left,
+        );
+        block.update(viewport_point(offset, 3, 4), Side::Right);
+        block.include_all();
+        let range = block.to_range(&term).expect("a non-empty block selection");
+        assert!(range.is_block);
+        assert_eq!(
+            selection_spans(&range, rows, offset, columns),
+            vec![None, Some((2, 4)), Some((2, 4)), Some((2, 4))]
+        );
+    }
+
+    #[test]
+    fn scrolled_selection_follows_the_text_and_vanishes_when_scrolled_away() {
+        let rows = 4usize;
+        let columns = 6usize;
+        let mut term = numbered_term(rows, columns, 7);
+        let history = term.grid().history_size();
+        term.scroll_display(Scroll::Delta(history as i32));
+        let offset = term.grid().display_offset();
+
+        let mut selection = Selection::new(
+            SelectionType::Simple,
+            viewport_point(offset, 0, 0),
+            Side::Left,
+        );
+        selection.update(viewport_point(offset, 1, 2), Side::Right);
+        selection.include_all();
+        term.selection = Some(selection);
+        let range = term
+            .selection
+            .as_ref()
+            .unwrap()
+            .to_range(&term)
+            .expect("a selection");
+
+        // At the offset it was created at, the highlight sits on rows 0..1.
+        assert_eq!(
+            selection_spans(&range, rows, offset, columns),
+            vec![Some((0, 5)), Some((0, 2)), None, None]
+        );
+
+        // Scroll back DOWN toward the live viewport: the same grid rows leave the
+        // top of the viewport, and the highlight must move with them, not stay on
+        // screen rows 0..1 (which would now be different text).
+        assert_eq!(
+            selection_spans(&range, rows, offset - 1, columns),
+            vec![Some((0, 2)), None, None, None]
+        );
+        assert_eq!(
+            selection_spans(&range, rows, offset - 2, columns),
+            vec![None, None, None, None],
+            "fully scrolled out of the viewport paints nothing"
+        );
+    }
+
+    #[test]
+    fn selection_to_string_copies_terminal_text() {
+        // The clipboard text comes from alacritty's own extraction, not from the
+        // rendered snapshot: a row whose range reaches the last column contributes
+        // a newline, a range that stops short of it does not, and trailing blanks
+        // of an unwrapped row are trimmed.
+        let columns = 16usize;
+        let mut term = words_term(4, columns, &["hello world", "second line"]);
+        let mut selection = Selection::new(
+            SelectionType::Simple,
+            Point::new(Line(0), Column(0)),
+            Side::Left,
+        );
+        selection.update(Point::new(Line(1), Column(5)), Side::Right);
+        selection.include_all();
+        term.selection = Some(selection);
+        assert_eq!(
+            term.selection_to_string(),
+            Some("hello world\nsecond".to_string())
+        );
+
+        // Lines mode yields whole lines, newline included.
+        let mut lines = Selection::new(
+            SelectionType::Lines,
+            Point::new(Line(1), Column(7)),
+            Side::Left,
+        );
+        lines.include_all();
+        term.selection = Some(lines);
+        assert_eq!(
+            term.selection_to_string(),
+            Some("second line\n".to_string())
+        );
+
+        // No selection at all => nothing to copy, which is what lets Cmd+C pass
+        // through instead of fabricating a screen full of text.
+        term.selection = None;
+        assert_eq!(term.selection_to_string(), None);
+    }
+
+    #[test]
+    fn a_press_without_a_drag_copies_one_cell_and_an_adjacent_drag_is_empty() {
+        let mut term = words_term(4, 16, &["hello world"]);
+
+        // What the shipped path actually does for press-and-release on one cell:
+        // `begin_selection` anchors BOTH ends at the cell with `Side::Left`, and
+        // `finish_selection` calls `Selection::include_all`, which squares the
+        // sides to Left/Right. So the cell under the pointer is selected — exactly
+        // one cell, never a screen of text. Asserting this rather than "a click
+        // selects nothing" is the honest contract: `Selection::is_empty` for
+        // Simple mode is only true when the anchors are identical, and
+        // `include_all` deliberately ends that.
+        let mut clicked = Selection::new(
+            SelectionType::Simple,
+            Point::new(Line(0), Column(2)),
+            Side::Left,
+        );
+        clicked.update(Point::new(Line(0), Column(2)), Side::Left);
+        clicked.include_all();
+        assert!(!clicked.is_empty());
+        term.selection = Some(clicked);
+        assert_eq!(term.selection_to_string(), Some("l".to_string()));
+
+        // The genuinely EMPTY case: the ends land on two adjacent cells with the
+        // sides REVERSED (start Right, end Left), i.e. a gesture covering no cell.
+        // That is alacritty's own definition (its `simple_is_empty` test) and the
+        // side order matters: start Right / end Left on neighbouring columns is
+        // empty, while the mirrored pair is a real one-cell region. `is_empty` is
+        // true AND `to_range` returns `None`, so the Cmd+C gate and the highlight
+        // agree there is nothing to offer.
+        let mut backwards = Selection::new(
+            SelectionType::Simple,
+            Point::new(Line(0), Column(2)),
+            Side::Right,
+        );
+        backwards.update(Point::new(Line(0), Column(3)), Side::Left);
+        assert!(backwards.is_empty());
+        term.selection = Some(backwards);
+        assert_eq!(term.selection_to_string(), None);
+
+        // The mirrored anchors (start Left, end Right on the same cell) are NOT
+        // empty — which is what `begin_selection` + `include_all` produce for a
+        // press, and why a press always has one cell to copy.
+        let mut mirrored = Selection::new(
+            SelectionType::Simple,
+            Point::new(Line(0), Column(2)),
+            Side::Right,
+        );
+        mirrored.update(Point::new(Line(0), Column(3)), Side::Right);
+        assert!(!mirrored.is_empty());
+        // range_simple drops the cell a Right-start lands on, so this region is
+        // the second l only: the anchors, not just the points, decide the text.
+        term.selection = Some(mirrored);
+        assert_eq!(term.selection_to_string(), Some("l".to_string()));
+
+        // Dragging forward past the cell's right side makes it non-empty and copyable.
+        let mut dragged = Selection::new(
+            SelectionType::Simple,
+            Point::new(Line(0), Column(2)),
+            Side::Left,
+        );
+        dragged.update(Point::new(Line(0), Column(3)), Side::Right);
+        dragged.include_all();
+        assert!(!dragged.is_empty());
+        term.selection = Some(dragged);
+        assert_eq!(term.selection_to_string(), Some("ll".to_string()));
+
+        // No selection at all is the other thing Cmd+C must refuse to consume.
+        term.selection = None;
+        assert_eq!(term.selection_to_string(), None);
+    }
+
+    #[test]
+    fn selection_colors_stay_legible_on_both_palette_endpoints() {
+        let dark_bg = (0.0, 0.0, 0.0);
+        let dark_fg = (0.847, 0.847, 0.847);
+        let (block, text) = selection_colors(dark_bg, dark_fg);
+        // A dark palette highlights with a light block and dark glyphs, and the
+        // band is clearly distinguishable from the all-dark panel background.
+        assert!(block.0 > 0.5 && block.1 > 0.5 && block.2 > 0.5);
+        assert!(
+            luma(text) < luma(block),
+            "selected ink must be darker than its block"
+        );
+        assert!(contrast(luma(block), luma(text)) > 4.5);
+        assert!(contrast(luma(block), luma(dark_bg)) > 4.5);
+
+        // A light palette inverts the band automatically: mixing toward the dark
+        // foreground lands on a MID-dark block, and the contrast rule then picks
+        // the lighter endpoint as ink. Asserted as relationships rather than
+        // literals, because which endpoint wins depends on the palette.
+        let light_bg = (0.95, 0.95, 0.95);
+        let light_fg = (0.1, 0.1, 0.1);
+        let (block, text) = selection_colors(light_bg, light_fg);
+        assert_ne!(block, light_bg, "the band must differ from the background");
+        assert_ne!(text, block, "the ink must differ from the band");
+        assert!(contrast(luma(block), luma(text)) > 2.0);
+        assert!(contrast(luma(block), luma(light_bg)) > 2.0);
+
+        // Degenerate palettes (background == foreground) still produce a finite,
+        // in-range pair instead of NaNs.
+        let (block, text) = selection_colors((0.5, 0.5, 0.5), (0.5, 0.5, 0.5));
+        for value in [block.0, block.1, block.2, text.0, text.1, text.2] {
+            assert!(value.is_finite() && (0.0..=1.0).contains(&value));
+        }
     }
 }

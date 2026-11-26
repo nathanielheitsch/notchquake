@@ -6,6 +6,9 @@ pub struct Context {
     pub terminal_open: bool,
     pub panel_is_key: bool,
     pub event_is_panel: bool,
+    /// Whether the selected session currently holds a non-empty text selection.
+    /// Cmd+C is only consumed when there is something to copy.
+    pub has_selection: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -22,7 +25,11 @@ pub enum Command {
     CloseTab,
     SelectTab(usize),
     Paste,
-    CopyUnavailable,
+    /// Copy the current selection. Routed ONLY when `Context::has_selection`
+    /// is true: with no selection Cmd+C is `PassThrough`, so the chord is not
+    /// swallowed by an app that has nothing to put on the pasteboard (and never
+    /// copies a whole screen the user did not select).
+    Copy,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -53,7 +60,13 @@ pub fn classify(context: Context, key: u16, text: &str, m: Modifiers, new_tab: C
         return match key {
             13 => Route::Command(Command::CloseTab),
             9 => Route::Command(Command::Paste),
-            8 => Route::Command(Command::CopyUnavailable),
+            8 => {
+                if context.has_selection {
+                    Route::Command(Command::Copy)
+                } else {
+                    Route::PassThrough
+                }
+            }
             // Carbon virtual key codes for 1…8 (not contiguous).
             18 | 19 | 20 | 21 | 23 | 22 | 26 | 28 => {
                 let index = [18, 19, 20, 21, 23, 22, 26, 28]
@@ -81,7 +94,10 @@ pub fn classify(context: Context, key: u16, text: &str, m: Modifiers, new_tab: C
         125 => Some(b"\x1b[B"),
         124 => Some(b"\x1b[C"),
         123 => Some(b"\x1b[D"),
-        117 => Some(b"\x1b[3~"),
+        // Treat both physical Delete keys as terminal backspace. macOS sends
+        // key code 117 for the dedicated forward-delete key; users expect the
+        // Delete key to behave like the keyboard's Backspace in the terminal.
+        117 => Some(b"\x7f"),
         _ => None,
     };
     if let Some(bytes) = special {
@@ -117,6 +133,7 @@ mod tests {
             terminal_open: true,
             panel_is_key: true,
             event_is_panel: true,
+            has_selection: false,
         }
     }
 
@@ -159,10 +176,83 @@ mod tests {
     }
 
     #[test]
+    fn copy_is_routed_only_with_a_selection() {
+        let command = Modifiers {
+            command: true,
+            ..Modifiers::default()
+        };
+        // Cmd+C is key code 8. With nothing selected it must pass through, not
+        // be consumed by a panel that would have nothing to put on the
+        // pasteboard (and must never invent a whole-screen copy).
+        assert_eq!(
+            classify(terminal(), 8, "c", command, DEFAULT_NEW_TAB),
+            Route::PassThrough
+        );
+        assert_eq!(
+            classify(
+                Context {
+                    has_selection: true,
+                    ..terminal()
+                },
+                8,
+                "c",
+                command,
+                DEFAULT_NEW_TAB,
+            ),
+            Route::Command(Command::Copy)
+        );
+        // A closed panel or a non-key panel never copies either, selected or not.
+        for c in [
+            Context::default(),
+            Context {
+                has_selection: true,
+                ..Context::default()
+            },
+            Context {
+                panel_is_key: false,
+                has_selection: true,
+                ..terminal()
+            },
+            Context {
+                event_is_panel: false,
+                has_selection: true,
+                ..terminal()
+            },
+        ] {
+            assert_eq!(
+                classify(c, 8, "c", command, DEFAULT_NEW_TAB),
+                Route::PassThrough
+            );
+        }
+        // Cmd+Shift+C and friends stay AppKit/menu routing either way.
+        assert_eq!(
+            classify(
+                Context {
+                    has_selection: true,
+                    ..terminal()
+                },
+                8,
+                "C",
+                Modifiers {
+                    command: true,
+                    shift: true,
+                    ..Modifiers::default()
+                },
+                DEFAULT_NEW_TAB,
+            ),
+            Route::PassThrough
+        );
+    }
+
+    #[test]
     fn ordinary_special_control_and_paste() {
         assert_eq!(
             classify(terminal(), 13, "w", Modifiers::default(), DEFAULT_NEW_TAB),
             Route::Bytes(b"w".to_vec())
+        );
+        assert_eq!(
+            classify(terminal(), 117, "", Modifiers::default(), DEFAULT_NEW_TAB),
+            Route::Bytes(b"\x7f".to_vec())
         );
         assert_eq!(
             classify(

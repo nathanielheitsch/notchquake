@@ -166,14 +166,44 @@ define_class!(
                 NSEventMask::LeftMouseDown,
                 &click_block,
             );
-            // Scroll wheel: one global monitor. macOS keeps only ONE global
-            // monitor per event type, so a second ScrollWheel monitor would
-            // silently drop this one (that was the old bug that killed the
-            // wheel).
+            // Scroll wheel FALLBACK: one global monitor, because macOS keeps only
+            // ONE global monitor per event type and a second ScrollWheel monitor
+            // silently drops the first (the old bug that killed the wheel).
+            //
+            // The PRIMARY path is `NotchView`'s own `scrollWheel:` override —
+            // AppKit routes a scroll event to the view under the cursor, so a
+            // gesture over the panel never reaches a global monitor at all. This
+            // monitor only covers gestures delivered to ANOTHER target, and
+            // `scroll_wheel_at_screen_point` gates them on the absolute pointer
+            // position: a wheel gesture over some other app must scroll THAT app,
+            // not the notch. The two paths cannot double-count one gesture, since
+            // AppKit delivers a scroll event to exactly one target.
+            //
+            // `scrollingDeltaY` + `hasPreciseScrollingDeltas` — NOT `deltaY` — are
+            // the documented pair: for a legacy mouse wheel `scrollingDeltaY` is
+            // already a row count, and `NotchView::scroll_wheel` uses it as such
+            // instead of dividing it by the row height (which made a wheel notch
+            // compute to zero lines).
+            //
+            // `isDirectionInvertedFromDevice()` is threaded too, so BOTH wheel
+            // paths hand the scroll-direction flag to the one place that interprets
+            // it (`NotchView::scroll_direction_delta`). Per NSEvent.h AppKit folds
+            // the user's preference into the delivered delta itself and the flag
+            // only reports that it did, so this path must NOT negate here — doing
+            // so would invert the preference back and double-apply it.
             let view_for_wheel = view.clone();
             let wheel_block = RcBlock::new(move |event: NonNull<NSEvent>| {
                 if MainThreadMarker::new().is_some() {
-                    view_for_wheel.scroll_wheel(unsafe { event.as_ref() }.deltaY());
+                    let event_ref = unsafe { event.as_ref() };
+                    // Absolute screen point, same as the click fallback: a global
+                    // monitor event has no owning window, so `locationInWindow`
+                    // cannot be trusted here (lesson 11).
+                    view_for_wheel.scroll_wheel_at_screen_point(
+                        &NSEvent::mouseLocation(),
+                        event_ref.hasPreciseScrollingDeltas(),
+                        event_ref.isDirectionInvertedFromDevice(),
+                        event_ref.scrollingDeltaY(),
+                    );
                 }
             });
             let wheel_monitor = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(
